@@ -42,6 +42,7 @@ function formatUsd(amount: number): string {
 
 function modelLabel(modelId: string | null): string | null {
   if (!modelId) return null;
+  if (modelId === 'openai/gpt-6.3-astra') return 'GPT-6.3 Astra';
   if (modelId === 'openai/gpt-6.2-astra') return 'GPT-6.2 Astra';
   if (modelId === 'anthropic/claude-fable-5.2') return 'Claude Fable 5.2';
   return modelId;

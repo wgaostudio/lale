@@ -57,7 +57,7 @@ Overleaf project, and check the claims there in the same order:
 pnpm research -- --source ~/path/to/graded-domains-corrected.tex --prepare-only
 ```
 
-Options: `--model openai/gpt-6.2-astra|anthropic/claude-fable-5.2`,
+Options: `--model openai/gpt-6.3-astra|openai/gpt-6.2-astra|anthropic/claude-fable-5.2` (default: the configured model, GPT-6.3 Astra),
 `--only lem:3,thm:main`, `--timeout-minutes 240` (per claim). Claims run in
 dependency order — `def:gk def:fg def:q lem:3 lem:1 lem:2 thm:as thm:3
 thm:main` — in one project, so each sees those before it. The spend cap is

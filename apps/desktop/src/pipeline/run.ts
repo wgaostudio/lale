@@ -1175,7 +1175,23 @@ async function executePipeline(
         emit('proofSteps', 'info',
           `Prover: ${proverModel}, ${input.prover?.budget ?? 'standard'} budget (up to ${formatUsd(preset.step.ceilingUsd)} a step)`);
       }
-      if (!agentConfig) emit('proofSteps', 'info', 'Model prices unavailable; steps get the one-shot prover');
+      // No price on OpenRouter almost always means a model ID OpenRouter does
+      // not list (a new model under a guessed name). Falling back to the
+      // one-shot prover would spend the run on a far weaker prover without
+      // saying so; stop and say why instead. Other providers never had prices,
+      // and keep the one-shot path.
+      const onOpenRouter = (() => {
+        try { return new URL(proposerRow?.baseUrl ?? '').hostname === 'openrouter.ai'; } catch { return false; }
+      })();
+      if (!agentConfig && proverModel && (onOpenRouter || input.prover?.model)) {
+        emit('proofSteps', 'error',
+          `OpenRouter lists no price for model "${proverModel}", so its spend cannot be bounded. The model ID is probably wrong `
+          + 'or not yet listed (see openrouter.ai/models), or the price list could not be fetched. Stopping rather than '
+          + 'falling back to the much weaker one-shot prover.');
+        finish('verificationBlocked');
+        return;
+      }
+      if (!agentConfig) emit('proofSteps', 'info', 'Model prices unavailable for this provider; steps get the one-shot prover');
 
       const skeleton = await withHeartbeat(
         () => checkProofSkeleton(

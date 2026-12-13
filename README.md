@@ -157,8 +157,10 @@ without a stored mode default to `full`.
   panel lists them as inherited. This is conservative — every step gets them,
   not only the steps that use the cited claim. Verify cannot use such a claim
   and reports `dependencyMissing`.
-- Default models are GPT-6.2 Astra for every role, with Claude Fable 5.2 as the
-  supported alternative (`SUPPORTED_PROVER_MODELS`).
+- Default models are GPT-6.3 Astra for every role, with GPT-6.2 Astra and
+  Claude Fable 5.2 as supported alternatives (`SUPPORTED_PROVER_MODELS`). A
+  Check proof steps run stops with an error if OpenRouter lists no price for
+  the chosen model, instead of falling back to the one-shot prover.
 - Proof generation in runs today is generate-and-check, not proof search: one model call
   writes a whole tactic block and Lean adjudicates. Lean's own tactic ladder is
   tried first, for free; past that a claim gets at most four model attempts,
