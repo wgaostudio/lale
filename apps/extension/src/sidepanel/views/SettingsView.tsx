@@ -114,8 +114,8 @@ function ProviderKeys({
 
 const PROVER_MODELS: Array<{ value: string; label: string }> = [
   { value: '', label: 'Configured proposer model' },
-  { value: 'openai/gpt-6.3-astra', label: 'GPT-6.3 Astra' },
   { value: 'openai/gpt-6.2-astra', label: 'GPT-6.2 Astra' },
+  { value: 'openai/gpt-6.3-astra', label: 'GPT-6.3 Astra' },
   { value: 'anthropic/claude-fable-5.2', label: 'Claude Fable 5.2' },
 ];
 

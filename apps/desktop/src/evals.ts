@@ -3,7 +3,7 @@ import { fileURLToPath } from 'node:url';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { parseLatexDocument, PARSER_VERSION } from '@lale/document-parser';
-import { AcceptedRunResponse, ProjectLookupResponse, RunResult } from '@lale/protocol';
+import { AcceptedRunResponse, ProjectLookupResponse, ProverModel, RunResult } from '@lale/protocol';
 import { judgeEvalCase, loadEvalCases, type EvalCase } from './eval-cases.js';
 
 // Offline: validates the fixtures. With --live: runs them against a running
@@ -15,6 +15,9 @@ const cases = loadEvalCases(JSON.parse(await readFile(join(root, 'evals/claims/c
 const onlyIndex = process.argv.indexOf('--only');
 const only = onlyIndex >= 0 ? new Set((process.argv[onlyIndex + 1] ?? '').split(',').filter(Boolean)) : null;
 const selected = only ? cases.filter((c) => only.has(c.id)) : cases;
+// `--model <id>` runs every Check proof steps case on that prover, to compare models on the same cases.
+const modelIndex = process.argv.indexOf('--model');
+const proverModel = modelIndex >= 0 ? ProverModel.parse(process.argv[modelIndex + 1]) : undefined;
 if (only && selected.length !== only.size) throw new Error(`Unknown case id in --only: ${[...only].filter((id) => !cases.some((c) => c.id === id)).join(', ')}`);
 
 if (!process.argv.includes('--live')) {
@@ -44,7 +47,10 @@ async function runCase(fixture: EvalCase): Promise<Record<string, unknown>> {
     snapshot: { source: 'overleaf', projectId: project.project!.overleafProjectId, documentText: fixture.latex,
       selectedText: null, url: null, capturedAt: new Date().toISOString() },
     parsedDocumentFingerprint: doc.fingerprint, parserVersion: PARSER_VERSION,
-    mode: fixture.mode, ...(fixture.prover ? { prover: fixture.prover } : {}),
+    mode: fixture.mode,
+    ...(fixture.prover || proverModel
+      ? { prover: { budget: fixture.prover?.budget ?? 'standard', ...fixture.prover, ...(proverModel ? { model: proverModel } : {}) } }
+      : {}),
   }));
   let result: RunResult | null = null;
   while (Date.now() - start < fixture.timeoutMinutes * 60_000) {
@@ -77,9 +83,9 @@ for (const fixture of selected) {
 
 const path = join(root, 'reports', `eval-${new Date().toISOString().replace(/[:.]/g, '-')}.json`);
 await mkdir(join(root, 'reports'), { recursive: true });
-await writeFile(path, JSON.stringify({ live: true, cases: reports }, null, 2));
+await writeFile(path, JSON.stringify({ live: true, model: proverModel ?? 'configured', cases: reports }, null, 2));
 console.table(reports.map((r) => ({ id: r['id'], outcome: r['outcome'], passed: r['passed'], falseAcceptance: r['falseAcceptance'],
   agentUsd: r['agentSpendUsd'], minutes: typeof r['durationMs'] === 'number' ? Math.round(r['durationMs'] / 6000) / 10 : null })));
-console.log(`Report: ${path}`);
+console.log(`Report: ${path}${proverModel ? ` (prover: ${proverModel})` : ''}`);
 if (reports.some((r) => r['falseAcceptance'])) console.log('FALSE ACCEPTANCES — a false theorem passed. Treat as a release blocker.');
 if (reports.some((r) => !r['passed'])) process.exitCode = 1;

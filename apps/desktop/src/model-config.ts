@@ -4,18 +4,19 @@
 import type { ModelRole, ProverModel, ProviderKind } from '@lale/protocol';
 
 export const DEFAULT_OPENROUTER_BASE_URL = 'https://openrouter.ai/api/v1';
-// GPT-6.3 Astra (Dec 2026) is the default. GPT-6.2 Astra and Claude Fable 5.2
-// led Autoform-Hard (research-level formalization) in Nov 2026, tied on 48 of
-// 56 tasks, with 6.2 Astra alone solving a 49th; both stay selectable. The 6.3
-// OpenRouter ID follows the naming 6.2 used and was not checked against
-// OpenRouter's list when added: a steps run stops with an error if OpenRouter
-// has no price for the model, rather than proceed with the one-shot prover.
-export const ASTRA_MODEL: ProverModel = 'openai/gpt-6.3-astra';
-export const ASTRA_6_2_MODEL: ProverModel = 'openai/gpt-6.2-astra';
+// GPT-6.2 Astra is the default: it led Autoform-Hard (research-level
+// formalization) in Nov 2026 with Claude Fable 5.2, and it is the model lale's
+// own Check proof steps evals have passed on. GPT-6.3 Astra (Dec 2026, same
+// price; its release notes are about audio and video, not proof) and Fable
+// 5.2 are selectable; compare with `pnpm evals -- --live --model <id>` before
+// changing the default. A steps run stops with an error if OpenRouter has no
+// price for the model, rather than proceed with the one-shot prover.
+export const ASTRA_MODEL: ProverModel = 'openai/gpt-6.2-astra';
+export const ASTRA_6_3_MODEL: ProverModel = 'openai/gpt-6.3-astra';
 export const FABLE_MODEL: ProverModel = 'anthropic/claude-fable-5.2';
 export const SUPPORTED_PROVER_MODELS: ReadonlyArray<{ modelId: ProverModel; label: string }> = [
-  { modelId: ASTRA_MODEL, label: 'GPT-6.3 Astra' },
-  { modelId: ASTRA_6_2_MODEL, label: 'GPT-6.2 Astra' },
+  { modelId: ASTRA_MODEL, label: 'GPT-6.2 Astra' },
+  { modelId: ASTRA_6_3_MODEL, label: 'GPT-6.3 Astra' },
   { modelId: FABLE_MODEL, label: 'Claude Fable 5.2' },
 ];
 export const DEFAULT_FORMALIZER_MODEL = ASTRA_MODEL;
@@ -46,7 +47,7 @@ export interface ProviderConfigSpec {
 // The advisory role only emits short JSON verdicts and needs far less of both.
 // The proposer has its own row below, so this effort governs formalization only.
 export function defaultProviderConfigSpecs(): ProviderConfigSpec[] {
-  // Astra 6.3 is the default across formalization, proving, and advisory calls.
+  // Astra 6.2 is the default across formalization, proving, and advisory calls.
   return [
     {
       role: 'formalizer',

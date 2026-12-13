@@ -157,8 +157,9 @@ without a stored mode default to `full`.
   panel lists them as inherited. This is conservative — every step gets them,
   not only the steps that use the cited claim. Verify cannot use such a claim
   and reports `dependencyMissing`.
-- Default models are GPT-6.3 Astra for every role, with GPT-6.2 Astra and
-  Claude Fable 5.2 as supported alternatives (`SUPPORTED_PROVER_MODELS`). A
+- Default models are GPT-6.2 Astra for every role, with GPT-6.3 Astra and
+  Claude Fable 5.2 as supported alternatives (`SUPPORTED_PROVER_MODELS`);
+  compare them on the evals with `pnpm evals -- --live --model <id>`. A
   Check proof steps run stops with an error if OpenRouter lists no price for
   the chosen model, instead of falling back to the one-shot prover.
 - Proof generation in runs today is generate-and-check, not proof search: one model call

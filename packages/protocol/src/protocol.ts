@@ -156,7 +156,7 @@ export const VerificationMode = z.enum(['full', 'formalizeOnly', 'proofSkeleton'
 export type VerificationMode = z.infer<typeof VerificationMode>;
 
 /**
- * Models offered for proving. GPT-6.3 Astra is the default; GPT-6.2 Astra and Claude Fable 5.2 led
+ * Models offered for proving. GPT-6.2 Astra is the default; it and Claude Fable 5.2 led
  * research-level formalization benchmarks as of Nov 2026. OpenRouter IDs.
  */
 export const ProverModel = z.enum(['openai/gpt-6.3-astra', 'openai/gpt-6.2-astra', 'anthropic/claude-fable-5.2']);
