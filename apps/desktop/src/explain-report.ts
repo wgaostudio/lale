@@ -1,6 +1,6 @@
-import { readdir, readFile } from 'node:fs/promises';
+import { readdir, readFile, stat } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 
 // Prints what happened in an eval or research report, case by case and step
 // by step: outcome, diagnostics, each step's Lean statement and how it read
@@ -16,22 +16,30 @@ const caseIndex = args.indexOf('--case');
 const onlyCase = caseIndex >= 0 ? args[caseIndex + 1] : undefined;
 const explicit = args.find((a, i) => a.endsWith('.json') && args[i - 1] !== '--case');
 
+// Newest by modification time: sorting names put every `research-…` report
+// after every `eval-…` one, whatever their dates.
 async function newestReport(): Promise<string> {
   const dir = join(root, 'reports');
-  const files = (await readdir(dir)).filter((f) => f.endsWith('.json')).sort();
+  const files = (await readdir(dir)).filter((f) => f.endsWith('.json'));
   if (!files.length) throw new Error(`No reports in ${dir}`);
-  return join(dir, files.at(-1)!);
+  const dated = await Promise.all(files.map(async (f) => ({ f, t: (await stat(join(dir, f))).mtimeMs })));
+  dated.sort((a, b) => a.t - b.t);
+  return join(dir, dated.at(-1)!.f);
 }
 
-const path = explicit ?? await newestReport();
+// pnpm runs this from apps/desktop; a relative path means the folder the
+// command was typed in, which pnpm passes as INIT_CWD.
+const path = explicit ? resolve(process.env['INIT_CWD'] ?? process.cwd(), explicit) : await newestReport();
 const report = JSON.parse(await readFile(path, 'utf8')) as { cases?: unknown[]; reports?: unknown[] };
 const entries = (report.cases ?? report.reports ?? []) as Array<Record<string, unknown>>;
 const flat = (v: unknown, n = 400): string => String(v ?? '').replace(/\s+/g, ' ').trim().slice(0, n);
 
 console.log(`Report: ${path}\n`);
+let shown = 0;
 for (const entry of entries) {
   const id = String(entry['id'] ?? entry['label']);
   if (onlyCase && id !== onlyCase) continue;
+  shown++;
   console.log(`== ${id}: ${entry['outcome']}${entry['passed'] === false ? ' (FAIL)' : ''}`);
   for (const f of (entry['failures'] as string[] | undefined) ?? []) console.log(`   expectation: ${f}`);
   for (const d of (entry['diagnostics'] as string[] | undefined) ?? []) console.log(`   log: ${flat(d, 600)}`);
@@ -53,4 +61,7 @@ for (const entry of entries) {
   const comp = argument['composition'] as Record<string, unknown> | null;
   if (comp) console.log(`   composition: ${comp['status']}${comp['closedBy'] ? ` by ${comp['closedBy']}` : ''}${comp['report'] ? ` — ${flat(comp['report'], 600)}` : ''}`);
   console.log(`   agent spend: $${Number(argument['agentSpendUsd'] ?? 0).toFixed(2)}\n`);
+}
+if (onlyCase && shown === 0) {
+  console.log(`No case "${onlyCase}" in this report. Pass a report path to choose another: pnpm explain -- reports/<file>.json --case ${onlyCase}`);
 }
