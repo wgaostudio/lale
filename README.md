@@ -48,7 +48,7 @@ This distinction matters more than any other in the project.
 
 | Mode | What it does | What a pass means |
 |---|---|---|
-| **Formalize only** | Formalizes the statement and runs the faithfulness checks. No proof attempt. | The statement can be expressed precisely and the formalization matches your prose. Cheap, and the fastest way to find ambiguity. |
+| **Formalize only** | Formalizes the statement and runs the faithfulness checks. No proof attempt. | The claim can be stated in Lean, and lale judged that the Lean says what your prose says. Nothing is proved. The cheapest check, and it flags words your paper may not define. |
 | **Check proof steps** (`proofSkeleton`) | Splits *your* proof into the steps it argues and the results it cites. States each step in Lean, with the cited results it uses as hypotheses, checks the statement reads back as your step, proves it, then checks the steps compose to the theorem in a short proof. | Your argument holds up, step by step — and a gap is localised to a step, with the prover's account of what is missing. If you cite results lale does not prove, the pass is `verifiedGivenCitations`: your argument is checked *given* them. |
 
 **Check proof steps** is the mode lale is built around. A prover left free to
