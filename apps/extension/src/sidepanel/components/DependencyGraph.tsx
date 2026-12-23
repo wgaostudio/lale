@@ -5,6 +5,7 @@ import {
   formatDocumentItemStatus,
   isRunning,
   shortLabel,
+  shownStatus,
   statusTone,
 } from '../lib/status';
 
@@ -77,7 +78,7 @@ export function DependencyGraph({
       <div className="graph-rows">
         {layout.rows.map((row) => {
           const runtime = findRuntime(state, row.claim.id);
-          const status = runtime?.status ?? 'pending';
+          const status = shownStatus(runtime);
           const tone = statusTone(status);
           const selected = row.claim.id === selectedClaimId;
 

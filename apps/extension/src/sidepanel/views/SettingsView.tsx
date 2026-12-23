@@ -3,6 +3,7 @@ import { Button, IconButton, Input, Panel, Section, Status } from '@lale/ui';
 import type { ProverOptions } from '@lale/protocol';
 import type { ExtensionState } from '../../shared/messages';
 import { TopBar } from '../components/TopBar';
+import { modelLabel } from '../lib/argument';
 
 /**
  * Reasoning effort comes from the desktop config rather than being assumed —
@@ -113,22 +114,26 @@ function ProviderKeys({
 }
 
 const PROVER_MODELS: Array<{ value: string; label: string }> = [
-  { value: '', label: 'Configured proposer model' },
   { value: 'openai/gpt-6.2-astra', label: 'GPT-6.2 Astra' },
   { value: 'openai/gpt-6.3-astra', label: 'GPT-6.3 Astra' },
   { value: 'anthropic/claude-fable-5.2', label: 'Claude Fable 5.2' },
 ];
 
+const RUN_CAPS_USD = [2, 5, 10, 25, 50, 100];
+
 /**
  * Check proof steps runs an agent per step, billed to your key. The budget is
  * per step: a hard budget allows long research-level steps, and also refuses
  * to let the prover give up early, so it costs more on a step that is false.
+ * The run limit is what bounds a whole proof.
  */
 function ProverSettings({
   preferences,
+  defaultModelId,
   onChange,
 }: {
   preferences: ProverOptions;
+  defaultModelId: string | null;
   onChange: (preferences: ProverOptions) => void;
 }) {
   return (
@@ -140,11 +145,11 @@ function ProverSettings({
           value={preferences.model ?? ''}
           onChange={(event) => {
             const model = event.target.value;
-            onChange(model
-              ? { ...preferences, model: model as NonNullable<ProverOptions['model']> }
-              : { budget: preferences.budget });
+            const { model: _previous, ...rest } = preferences;
+            onChange(model ? { ...rest, model: model as NonNullable<ProverOptions['model']> } : rest);
           }}
         >
+          <option value="">Same as proposer{defaultModelId ? ` (${modelLabel(defaultModelId)})` : ''}</option>
           {PROVER_MODELS.map((m) => (
             <option key={m.value} value={m.value}>{m.label}</option>
           ))}
@@ -161,9 +166,25 @@ function ProverSettings({
           <option value="hard">Hard — up to $25 a step, at least $5 before giving up</option>
         </select>
       </label>
+      <label className="setting-row">
+        <span className="lale-label">Limit for each check</span>
+        <select
+          className="lale-input"
+          value={preferences.runCapUsd ?? ''}
+          onChange={(event) => {
+            const { runCapUsd: _previous, ...rest } = preferences;
+            onChange(event.target.value ? { ...rest, runCapUsd: Number(event.target.value) } : rest);
+          }}
+        >
+          {RUN_CAPS_USD.map((usd) => (
+            <option key={usd} value={usd}>${usd}</option>
+          ))}
+          <option value="">No limit</option>
+        </select>
+      </label>
       <p className="lale-muted advisory-note">
-        Each step of your proof is proved separately. A step the prover cannot prove is reported
-        with what it found missing. Spending stops at the ceiling.
+        A check that reaches its limit saves its steps, and you can continue it later. The limit covers
+        proving the steps. The calls that state and compare them are billed on top.
       </p>
     </Section>
   );
@@ -286,7 +307,11 @@ export function SettingsView({
         </div>
       </Section>
       <ProviderKeys state={state} onSaveKey={onSaveKey} onClearKey={onClearKey} />
-      <ProverSettings preferences={state.proverPreferences} onChange={onSetProverPreferences} />
+      <ProverSettings
+        preferences={state.proverPreferences}
+        defaultModelId={state.proposerConfig?.modelId ?? null}
+        onChange={onSetProverPreferences}
+      />
       <Provisioning state={state} onStartProvision={onStartProvision} />
     </>
   );

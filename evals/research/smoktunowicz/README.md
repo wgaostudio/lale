@@ -60,9 +60,12 @@ pnpm research -- --source ~/path/to/graded-domains-corrected.tex --prepare-only
 Options: `--model openai/gpt-6.3-astra|openai/gpt-6.2-astra|anthropic/claude-fable-5.2` (default: the configured model, GPT-6.2 Astra),
 `--only lem:3,thm:main`, `--timeout-minutes 240` (per claim). Claims run in
 dependency order — `def:gk def:fg def:q lem:3 lem:1 lem:2 thm:as thm:3
-thm:main` — in one project, so each sees those before it. The spend cap is
-checked between claims; a claim already running is bounded by its per-step
-ceiling ($25 a step on the hard budget), not by the cap. Start with
+thm:main` — in one project, so each sees those before it. `--max-usd`
+caps the step prover's spend across the whole run, inside a claim as well as
+between claims; the calls that state and check steps are billed on top.
+`--step-usd 4` sets the ceiling for each step. To continue a run that stopped,
+or after revising a proof, pass `--project <id> --resume-from <runId> --only
+<claim>`; the report records the project. Start with
 `--only def:gk,def:fg,lem:3` to see the setup work before paying for the rest.
 
 The report goes to `reports/research-smoktunowicz-<time>.md` (and `.json`): each

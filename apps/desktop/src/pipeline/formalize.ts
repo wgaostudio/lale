@@ -1,9 +1,9 @@
-import type { ModelClient, TokenUsage } from '@lale/translator';
+import type { FormalizedTerm, ModelClient, TokenUsage } from '@lale/translator';
 import {
   formalizeDefinition as translatorFormalizeDefinition,
   formalizeStatement as translatorFormalize,
 } from '@lale/translator';
-import type { LeanRunner, LeanCheckOptions, LeanCheckResult } from '@lale/lean-runner';
+import type { LeanConstant, LeanRunner, LeanCheckOptions, LeanCheckResult } from '@lale/lean-runner';
 import { parseObligation, fillObligation } from '@lale/lean-runner';
 import type { NormalizedClaimContext } from './context.js';
 import { formatDependencyDeclarations } from './context.js';
@@ -16,6 +16,7 @@ import {
 } from './mathlib-index.js';
 import { withHeartbeat } from './heartbeat.js';
 import { sha256 } from './hash.js';
+import { capDiagnostics } from './feedback.js';
 
 // ---------------------------------------------------------------------------
 // Types
@@ -34,7 +35,10 @@ export interface FormalizeResult {
   artifactKind: 'theorem' | 'definition';
   theoremName: string;
   leanSource: string;
-  termMap: Record<string, string>;
+  /** The claim's terms as the formalizer explained them; see terms.ts for what is made of it. */
+  terms: FormalizedTerm[];
+  /** What the compiled statement uses, when Lean reported it. */
+  constants?: LeanConstant[];
   sourceHash: string;
   normalizedGoalTerm: string;
   attempts: StatementAttempt[];
@@ -79,7 +83,7 @@ const MAX_FORMALIZE_RETRIES = 3;
 interface FormalizationDraft {
   leanSource: string;
   declarationName: string;
-  termMap: Record<string, string>;
+  terms: FormalizedTerm[];
   usage: TokenUsage;
 }
 
@@ -324,7 +328,8 @@ async function runFormalizeLoop(
         artifactKind: spec.artifactKind,
         theoremName: draft.declarationName,
         leanSource,
-        termMap: draft.termMap,
+        terms: draft.terms,
+        ...(leanResult.certificate.constants ? { constants: leanResult.certificate.constants } : {}),
         sourceHash: sha256(leanSource),
         normalizedGoalTerm: leanResult.certificate.normalizedGoalTerm,
         attempts,
@@ -334,7 +339,7 @@ async function runFormalizeLoop(
 
     // Error — feed it back and retry.
     const diagnostics = [...importPreflight.diagnostics, ...describeLeanResult(leanResult)];
-    previousError = `Previous Lean source:\n${leanSource}\nDiagnostics:\n${diagnostics.join('\n')}`;
+    previousError = `Previous Lean source:\n${leanSource}\nDiagnostics:\n${capDiagnostics(diagnostics)}`;
     recordAttempt({ attemptIndex: i, status: 'error', leanSource, diagnostics, leanResult });
   }
 

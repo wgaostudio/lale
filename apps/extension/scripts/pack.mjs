@@ -15,8 +15,9 @@ const outFile = join(outDir, `lale-extension-${version}.zip`);
 
 mkdirSync(outDir, { recursive: true });
 rmSync(outFile, { force: true });
-// -r recurse, -q quiet, -X drop macOS resource forks the store rejects.
-execFileSync('zip', ['-rqX', outFile, '.'], { cwd: dist, stdio: 'inherit' });
+// -r recurse, -q quiet, -X drop macOS resource forks the store rejects. Vite's
+// own build manifest is no use to the extension.
+execFileSync('zip', ['-rqX', outFile, '.', '-x', '.vite/*'], { cwd: dist, stdio: 'inherit' });
 
 console.log(`Wrote ${outFile}`);
 console.log('Upload at https://chrome.google.com/webstore/devconsole — set visibility to Unlisted for a pre-release.');

@@ -88,6 +88,9 @@ test('the obligation parser refuses shapes that would let the statement move', (
     ['def helper : Nat := 0\ntheorem t : True := by sorry', /preamble may contain only/],
     // Term-mode proofs bypass the `by` block the proposer is allowed to fill.
     ['theorem t : True := trivial', /Expected := by/],
+    // A top-level let is still refused, but the refusal names it, so the
+    // model that wrote it is told what to change.
+    ['theorem t : ∀ n : Nat, let m := n + 0\n  m = n := by sorry', /Expected := by: the first top-level := belongs to `let`/],
   ];
   for (const [source, expected] of cases) {
     assert.throws(() => parseObligation(source), expected, `expected ${expected} for ${source}`);

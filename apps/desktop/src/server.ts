@@ -1,4 +1,4 @@
-import { readProofArgument } from './argument.js';
+import { readProofArgument, readTermMeanings } from './argument.js';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
@@ -6,7 +6,6 @@ import { homedir } from 'node:os';
 import { spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { type Database as DatabaseInstance } from 'better-sqlite3';
-import { LeanCheckCache } from '@lale/cache';
 import {
   AcceptedRunResponse,
   AcceptedProvisionResponse,
@@ -40,6 +39,7 @@ import {
   DEFAULT_WALL_CLOCK_CAP_MS,
   InformalAuditNotFoundError,
   runPipeline,
+  stopRun,
   subscribeSse,
 } from './pipeline/run.js';
 import { clearMathlibImportIndexCache } from './pipeline/mathlib-index.js';
@@ -100,7 +100,6 @@ const DEFAULT_MATHLIB_REVISION = 'v4.33.1';
 const log = new Logger();
 
 const db = openDb();
-const cache = new LeanCheckCache(db);
 // The token is never printed: a packaged app has no terminal to print it to,
 // and the extension now asks to pair instead of being handed a secret to carry.
 const bearerToken = getOrCreateToken(db);
@@ -273,6 +272,13 @@ async function route(req: IncomingMessage, res: ServerResponse): Promise<void> {
       return handleRunEvents(res, runId);
     }
     return handleGetRun(res, runId);
+  }
+
+  if (req.method === 'POST' && pathname.match(/^\/v1\/runs\/[^/]+\/stop$/)) {
+    const runId = pathname.split('/')[3];
+    if (!runId || !stopRun(db, runId)) { sendJson(res, 409, { error: 'This run is not in progress.' }); return; }
+    sendJson(res, 202, { protocolVersion: 1, runId, status: 'stopping' });
+    return;
   }
 
   if (req.method === 'POST' && pathname.match(/^\/v1\/runs\/[^/]+\/informal-audit\/(acknowledge|override)$/)) {
@@ -458,10 +464,6 @@ function normalizeLeanVersion(toolchain: string | null): string | null {
 // ---------------------------------------------------------------------------
 
 async function handleHealth(res: ServerResponse): Promise<void> {
-  const cacheEntries = (() => {
-    try { return cache.count(); } catch { return null; }
-  })();
-
   const lean = await getLeanStatus();
 
   sendJson(res, 200, {
@@ -469,7 +471,7 @@ async function handleHealth(res: ServerResponse): Promise<void> {
     version: VERSION,
     status: lean.available ? 'ok' : 'degraded',
     lean,
-    cache: { available: true, entries: cacheEntries },
+    cache: { available: false, entries: null },
   } satisfies HealthResponse);
 }
 
@@ -685,6 +687,7 @@ function handleGetRun(res: ServerResponse, runId: string): void {
     diagnostics: (db.prepare("SELECT message FROM run_events WHERE auditRunId = ? AND level IN ('warning', 'error') ORDER BY rowid").all(runId) as Array<{ message: string }>).map(row => row.message),
     durationMs: run.durationMs ?? null,
     argument: readProofArgument(db, runId),
+    terms: readTermMeanings(db, runId),
   } satisfies RunResult);
 }
 
@@ -1243,6 +1246,18 @@ function listProjectClaimStatuses(
         finishedAt: string | null;
       } | undefined;
 
+    const argumentRun = db
+      .prepare(
+        `SELECT ar.auditRunId
+         FROM audit_runs ar
+         JOIN claim_revisions cr ON cr.claimRevisionId = ar.targetClaimRevisionId
+         WHERE cr.claimIdentityId = ? AND ar.mode = 'proofSkeleton'
+           AND EXISTS (SELECT 1 FROM proof_steps ps WHERE ps.auditRunId = ar.auditRunId)
+         ORDER BY ar.startedAt DESC
+         LIMIT 1`,
+      )
+      .get(identity.claimIdentityId) as { auditRunId: string } | undefined;
+
     const latestEvent = latestRun
       ? db
           .prepare(
@@ -1260,8 +1275,9 @@ function listProjectClaimStatuses(
       claimFingerprint: latestRun?.claimFingerprint ?? null,
       label: identity.currentLabel,
       kind: identity.currentKind,
-      status: currentDocumentFingerprint && latestRun && currentDocumentFingerprint !== latestRun.documentFingerprint && ['verified', 'formalized'].includes(latestRun.outcome ?? '') ? 'stale' : normalizeClaimStatus(identity.statusCache, latestRun),
+      status: currentDocumentFingerprint && latestRun && currentDocumentFingerprint !== latestRun.documentFingerprint && ['verified', 'verifiedGivenCitations', 'formalized'].includes(latestRun.outcome ?? '') ? 'stale' : normalizeClaimStatus(identity.statusCache, latestRun),
       runId: latestRun?.auditRunId ?? null,
+      argumentRunId: argumentRun?.auditRunId ?? null,
       phase: parseRunPhase(latestRun?.phase),
       outcome: parseVerificationOutcome(latestRun?.outcome),
       message: latestEvent?.message ?? null,
@@ -1283,6 +1299,7 @@ function normalizeClaimStatus(
   if (latestRun?.status === 'finished') {
     const outcome = parseVerificationOutcome(latestRun.outcome);
     if (outcome === 'verified') return 'verified';
+    if (outcome === 'verifiedGivenCitations') return 'verifiedGivenCitations';
     if (outcome === 'formalized') return 'formalized';
     if (outcome === 'dependencyMissing' || outcome === 'verificationBlocked') return 'blocked';
     if (outcome) return 'failed';

@@ -16,3 +16,6 @@ tests/lean/Checks/
 
 # Research test copies are derived from copyrighted papers; keep them local.
 evals/research/**/local/
+
+# Papers under test, kept at the root. Copyrighted: never commit them.
+/*.tex

@@ -1,27 +1,21 @@
 import type { ArgumentCitation, ArgumentStep, ProofArgument } from '@lale/protocol';
 import { Panel, Pill, Status, type Tone } from '@lale/ui';
-import { LatexBlock } from './Latex';
+import {
+  compositionUnsettled,
+  formatUsd,
+  stoppedAtCap,
+  summarizeArgument,
+  viewStep,
+  type Activity,
+} from '../lib/argument';
+import { LatexBlock, LatexInline } from './Latex';
 
 /**
  * The author's argument as Check proof steps found it: which steps held, which
  * did not and why, what was assumed from the literature, and whether the
- * steps reach the theorem. The gap report is the point of the whole mode, so
+ * steps reach the theorem. It fills in while the check runs. The gap report is the point of the whole mode, so
  * it is shown in full, not behind a disclosure.
  */
-
-function stepTone(step: ArgumentStep): Tone {
-  if (step.status !== 'checked') return 'bad';
-  if (step.proofStatus === 'proved') return 'ok';
-  if (step.proofStatus === 'refuted') return 'bad';
-  return step.proofStatus === 'skipped' ? 'idle' : 'warn';
-}
-
-function stepLabel(step: ArgumentStep): string {
-  if (step.status !== 'checked') return step.status === 'blocked' ? 'could not be checked' : 'could not be stated';
-  if (step.proofStatus === 'proved') return 'proved';
-  if (step.proofStatus === 'refuted') return 'false';
-  return step.proofStatus === 'skipped' ? 'not attempted' : 'not proved';
-}
 
 function citationTone(citation: ArgumentCitation): Tone {
   if (citation.status === 'discharged') return 'ok';
@@ -31,39 +25,10 @@ function citationTone(citation: ArgumentCitation): Tone {
 
 const CITATION_LABEL: Record<ArgumentCitation['status'], string> = {
   assumed: 'assumed',
-  discharged: 'proved from Mathlib',
+  discharged: 'proved',
   rejected: 'rejected',
   unstated: 'could not be stated',
 };
-
-function formatUsd(amount: number): string {
-  return amount >= 0.01 || amount === 0 ? `$${amount.toFixed(2)}` : `$${amount.toFixed(4)}`;
-}
-
-function modelLabel(modelId: string | null): string | null {
-  if (!modelId) return null;
-  if (modelId === 'openai/gpt-6.3-astra') return 'GPT-6.3 Astra';
-  if (modelId === 'openai/gpt-6.2-astra') return 'GPT-6.2 Astra';
-  if (modelId === 'anthropic/claude-fable-5.2') return 'Claude Fable 5.2';
-  return modelId;
-}
-
-export function summarizeArgument(argument: ProofArgument): string {
-  const proved = argument.steps.filter((s) => s.status === 'checked' && s.proofStatus === 'proved').length;
-  const parts = [`${proved}/${argument.steps.length} steps proved`];
-  const refuted = argument.steps.filter((s) => s.proofStatus === 'refuted').length;
-  if (refuted) parts.push(`${refuted} shown false in Lean`);
-  const assumed = argument.citations.filter((c) => c.status === 'assumed').length;
-  if (assumed) parts.push(`${assumed} cited result${assumed === 1 ? '' : 's'} assumed`);
-  const composition = argument.composition;
-  if (composition?.status === 'proved') parts.push('steps reach the theorem');
-  if (composition?.status === 'unproved') parts.push("steps don't reach the theorem");
-  if (argument.agentSpendUsd > 0) {
-    const model = modelLabel(argument.proverModel);
-    parts.push(`${formatUsd(argument.agentSpendUsd)}${model ? ` on ${model}` : ''}${argument.budget === 'hard' ? ' (hard budget)' : ''}`);
-  }
-  return parts.join(' · ');
-}
 
 function LeanDetails({ title, source, backtranslation }: { title: string; source: string | null; backtranslation: string | null }) {
   if (!source && !backtranslation) return null;
@@ -76,25 +41,43 @@ function LeanDetails({ title, source, backtranslation }: { title: string; source
   );
 }
 
-function StepItem({ step, citations }: { step: ArgumentStep; citations: ArgumentCitation[] }) {
+function StepItem({
+  step,
+  citations,
+  live,
+  activity,
+  onJump,
+}: {
+  step: ArgumentStep;
+  citations: ArgumentCitation[];
+  live: boolean;
+  activity: Activity | null;
+  onJump: (passage: string) => void;
+}) {
   const cited = step.cites.map((i) => citations.find((c) => c.idx === i)).filter((c): c is ArgumentCitation => c !== undefined);
-  const failed = !(step.status === 'checked' && step.proofStatus === 'proved');
+  const view = viewStep(step, live, activity);
   return (
     <li className="argument-step">
       <div className="argument-step-head">
         <span className="argument-index lale-mono">{step.idx}</span>
-        <Status tone={stepTone(step)}>{stepLabel(step)}</Status>
-        {step.proofStatus === 'proved' && step.closedBy && step.closedBy !== 'agent' ? (
+        <Status tone={view.tone} pulse={view.pulse}>{view.label}</Status>
+        {view.tone === 'ok' && step.closedBy && step.closedBy !== 'agent' ? (
           <span className="lale-muted">by <span className="lale-mono">{step.closedBy}</span></span>
+        ) : null}
+        {step.reusedFrom && view.tone === 'ok' ? (
+          <span className="lale-muted" title="Proved in an earlier check. Lean rechecked it in this one.">kept from last check</span>
         ) : null}
         {step.uses.length ? <span className="lale-muted">uses {step.uses.join(', ')}</span> : null}
         {cited.map((c) => (
-          <Pill key={c.idx} title={c.statement}>cites {c.name}</Pill>
+          <Pill key={c.idx} title={c.statement}>cites <LatexInline source={c.name} /></Pill>
         ))}
-        {step.turns ? <span className="lale-muted">{step.turns} turns{step.spentUsd ? `, ${formatUsd(step.spentUsd)}` : ''}</span> : null}
+        {step.turns && step.spentUsd ? <span className="lale-muted">{formatUsd(step.spentUsd)}</span> : null}
+        <button type="button" className="argument-jump" title="Select this passage in Overleaf" onClick={() => onJump(step.sourceText)}>
+          Show in paper
+        </button>
       </div>
       <LatexBlock source={step.claim} />
-      {failed && step.report ? (
+      {view.explains && step.report ? (
         <div className="callout" data-tone={step.proofStatus === 'refuted' ? 'bad' : 'warn'}>
           <div className="callout-body">
             <span className="callout-title">
@@ -104,7 +87,7 @@ function StepItem({ step, citations }: { step: ArgumentStep; citations: Argument
           </div>
         </div>
       ) : null}
-      {failed && !step.report && step.diagnostics.length ? (
+      {view.explains && !step.report && step.diagnostics.length ? (
         <p className="lale-muted argument-diagnostic">{step.diagnostics[0]}</p>
       ) : null}
       <LeanDetails title="Lean statement" source={step.leanStatement} backtranslation={step.backtranslation} />
@@ -113,29 +96,62 @@ function StepItem({ step, citations }: { step: ArgumentStep; citations: Argument
   );
 }
 
-export function ArgumentView({ argument }: { argument: ProofArgument }) {
+export function ArgumentView({
+  argument,
+  live,
+  activity,
+  onJump,
+}: {
+  argument: ProofArgument;
+  live: boolean;
+  activity: Activity | null;
+  onJump: (passage: string) => void;
+}) {
   const composition = argument.composition;
+  const unsettled = compositionUnsettled(argument);
   return (
     <div className="argument">
-      <p className="lale-muted argument-summary">{summarizeArgument(argument)}</p>
+      <p className="lale-muted argument-summary" aria-live="polite">{summarizeArgument(argument, activity)}</p>
+
+      {!live && stoppedAtCap(argument) ? (
+        <div className="callout">
+          <div className="callout-body">
+            <span className="callout-title">The spending limit was reached</span>
+            <p className="lale-muted">The steps marked “not attempted” were left for later. Continue the check to go on from here.</p>
+          </div>
+        </div>
+      ) : null}
 
       <ol className="argument-steps">
         {argument.steps.map((step) => (
-          <StepItem key={step.idx} step={step} citations={argument.citations} />
+          <StepItem key={step.idx} step={step} citations={argument.citations} live={live} activity={activity} onJump={onJump} />
         ))}
       </ol>
 
+      {live && activity?.stepIdx === null ? (
+        <div className="callout">
+          <div className="callout-body">
+            <Status tone="warn" pulse>combining the steps</Status>
+            <p className="lale-muted">Every step is proved. Checking that together they give the theorem.</p>
+          </div>
+        </div>
+      ) : null}
+
       {composition && composition.status !== 'skipped' ? (
-        <div className="callout" data-tone={composition.status === 'proved' ? undefined : 'bad'}>
+        <div className="callout" data-tone={composition.status === 'proved' ? 'ok' : unsettled ? 'warn' : 'bad'}>
           <div className="callout-body">
             <span className="callout-title">
               {composition.status === 'proved'
                 ? composition.conditionalOn.length
-                  ? 'The steps reach the theorem, given the cited results below'
-                  : 'The steps reach the theorem'
-                : "The steps don't reach the theorem"}
+                  ? 'The steps give the theorem, assuming the cited results below'
+                  : 'The steps give the theorem'
+                : unsettled
+                  ? 'Every step holds, but the budget ran out while combining them'
+                  : "The steps don't give the theorem"}
             </span>
-            {composition.status !== 'proved' && (composition.report ?? composition.diagnostics[0]) ? (
+            {unsettled ? (
+              <p className="lale-muted">This says nothing about your proof yet. Continue the check to settle it.</p>
+            ) : composition.status !== 'proved' && (composition.report ?? composition.diagnostics[0]) ? (
               <p>{composition.report ?? composition.diagnostics[0]}</p>
             ) : null}
           </div>
@@ -150,7 +166,7 @@ export function ArgumentView({ argument }: { argument: ProofArgument }) {
               {argument.citations.map((citation) => (
                 <li key={citation.idx}>
                   <div className="argument-step-head">
-                    <span className="argument-citation-name">{citation.name}</span>
+                    <span className="argument-citation-name"><LatexInline source={citation.name} /></span>
                     <Status tone={citationTone(citation)}>{CITATION_LABEL[citation.status]}</Status>
                   </div>
                   <LatexBlock source={citation.statement} />

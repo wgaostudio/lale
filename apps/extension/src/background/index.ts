@@ -4,6 +4,7 @@ import {
   RunResult,
   AcceptedRunResponse,
   CreateProjectRequest,
+  DEFAULT_RUN_CAP_USD,
   HealthResponse,
   InformalAuditVerdict,
   ProjectLookupRequest,
@@ -18,6 +19,7 @@ import {
   type ExtensionClaimStatus,
 } from '@lale/protocol';
 import { PARSER_VERSION } from '@lale/document-parser';
+import { locatePassage } from '../shared/passage';
 import type { ParsedClaim } from '@lale/document-parser';
 import type {
   BackgroundBroadcastMessage,
@@ -36,6 +38,9 @@ const BEARER_TOKEN_STORAGE_KEY = 'lale.bearerToken';
 const PROVER_PREFERENCES_STORAGE_KEY = 'lale.proverPreferences';
 const MAX_PROVISION_EVENTS = 80;
 const MAX_RUN_EVENTS = 120;
+/** Step results held at once; an older one is read again when its claim is opened. */
+const MAX_ARGUMENTS = 8;
+/** Agent spend a new install allows one Check proof steps run before it stops and saves. */
 
 async function getBearerToken(): Promise<string | null> {
   const stored = await chrome.storage.local.get(BEARER_TOKEN_STORAGE_KEY).catch(() => ({}));
@@ -67,9 +72,7 @@ let state: ExtensionState = {
   snapshot: null,
   parsedDocument: null,
   claimStates: [],
-  activeRunId: null,
   latestRunEvents: [],
-  latestAcceptedRun: null,
   informalAudit: null,
   formalizerConfig: null,
   proposerConfig: null,
@@ -77,8 +80,11 @@ let state: ExtensionState = {
   hasOpenRouterKey: false,
   provision: null,
   provisionEvents: [],
-  proverPreferences: { budget: 'standard' },
-  latestArgument: null,
+  proverPreferences: { budget: 'standard', runCapUsd: DEFAULT_RUN_CAP_USD },
+  arguments: {},
+  terms: {},
+  stoppingRunId: null,
+  startError: null,
   error: null,
   updatedAt: new Date().toISOString(),
 };
@@ -86,6 +92,19 @@ let state: ExtensionState = {
 chrome.runtime.onInstalled.addListener(() => {
   void chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true });
 });
+
+/** What belongs to the open paper, and is dropped when another one is opened. */
+const PAPER_STATE = {
+  snapshot: null,
+  parsedDocument: null,
+  claimStates: [],
+  arguments: {},
+  terms: {},
+  latestRunEvents: [],
+  informalAudit: null,
+  startError: null,
+  stoppingRunId: null,
+} satisfies Partial<ExtensionState>;
 
 const restoredState = restoreState();
 
@@ -114,9 +133,12 @@ async function handleMessage(message: unknown, tabId: number | null): Promise<un
 
 async function handleContentMessage(message: ContentToBackgroundMessage): Promise<void> {
   if (message.type === 'content.projectDetected') {
+    const samePaper = state.projectContext?.projectId === message.project.projectId;
     await setState({
       projectContext: message.project,
       error: null,
+      // Claims are known by their labels, and another paper has a lem:1 too.
+      ...(samePaper ? {} : PAPER_STATE),
     });
     await refreshDesktopState();
     return;
@@ -147,14 +169,17 @@ async function handleSidepanelMessage(
     case 'sidepanel.refreshDesktop':
       await refreshDesktopState();
       return state;
-    case 'sidepanel.createProject':
-      await createProject();
+    case 'sidepanel.loadArgument':
+      await loadArgument(message.claimId);
+      return state;
+    case 'sidepanel.stopRun':
+      await stopRun(message.runId);
       return state;
     case 'sidepanel.verifyClaim':
-      await verifyClaim(message.claimId, message.mode ?? 'full');
+      await verifyClaim(message.claimId, message.mode, message.resumeFromRunId);
       return state;
     case 'sidepanel.jumpToSource':
-      await jumpToSource(message.claimId, tabId);
+      await jumpToSource(message.claimId, tabId, message.passage, message.anywhere);
       return state;
     case 'sidepanel.acknowledgeInformalAudit':
       await acknowledgeInformalAudit(message.runId, message.reason);
@@ -316,7 +341,28 @@ async function createProject(): Promise<void> {
   });
 }
 
-async function verifyClaim(claimId: string, mode: VerificationMode = 'full'): Promise<void> {
+async function verifyClaim(claimId: string, mode: VerificationMode, resumeFromRunId?: string): Promise<void> {
+  const before = state.claimStates.find((item) => item.claimId === claimId);
+  try {
+    // The first check of a document links it; there is nothing to ask about.
+    if (state.projectStatus === 'notLinked') await createProject();
+    await submitRun(claimId, mode, resumeFromRunId);
+  } catch (error) {
+    // Nothing was started, so the claim is not being checked.
+    await setState({
+      claimStates: updateClaimRuntime(state.claimStates, claimId, normalizeClaimRuntime(claimId, before)),
+      startError: { claimId, message: error instanceof Error ? error.message : String(error) },
+    });
+  }
+}
+
+/** The desktop's own words when it gives them: they name what to fix. */
+async function desktopError(response: Response): Promise<Error> {
+  const body = await response.json().catch(() => null) as { error?: unknown } | null;
+  return new Error(typeof body?.error === 'string' ? body.error : `The desktop app returned HTTP ${response.status}.`);
+}
+
+async function submitRun(claimId: string, mode: VerificationMode, resumeFromRunId?: string): Promise<void> {
   if (!state.snapshot || !state.parsedDocument) {
     throw new Error('No document snapshot available.');
   }
@@ -332,10 +378,9 @@ async function verifyClaim(claimId: string, mode: VerificationMode = 'full'): Pr
       outcome: null,
       updatedAt: new Date().toISOString(),
     }),
-    activeRunId: null,
     latestRunEvents: [],
-    latestAcceptedRun: null,
     informalAudit: null,
+    startError: null,
   });
 
   const token = await getBearerToken();
@@ -348,8 +393,10 @@ async function verifyClaim(claimId: string, mode: VerificationMode = 'full'): Pr
     parsedDocumentFingerprint: state.parsedDocument.fingerprint,
     parserVersion: PARSER_VERSION,
     mode,
-    // Only Check proof steps runs the agent prover; other modes ignore it.
-    ...(mode === 'proofSkeleton' ? { prover: state.proverPreferences } : {}),
+    // Formalize only proves nothing, so it has no use for these.
+    ...(mode === 'proofSkeleton'
+      ? { prover: { ...state.proverPreferences, ...(resumeFromRunId ? { resumeFromRunId } : {}) } }
+      : {}),
   };
 
   const response = await fetch(`${DESKTOP_URL}/v1/verify`, {
@@ -358,14 +405,10 @@ async function verifyClaim(claimId: string, mode: VerificationMode = 'full'): Pr
     body: JSON.stringify(request),
   });
 
-  if (!response.ok) {
-    throw new Error(`Desktop app returned HTTP ${response.status}`);
-  }
+  if (!response.ok) throw await desktopError(response);
 
   const accepted = AcceptedRunResponse.parse(await response.json());
   await setState({
-    activeRunId: accepted.runId,
-    latestAcceptedRun: accepted,
     claimStates: updateClaimRuntime(state.claimStates, claimId, {
       status: 'checking',
       runId: accepted.runId,
@@ -415,10 +458,10 @@ function subscribeToRunEvents(runId: string, claimId: string, token: string | nu
   const complete = async (outcome: string | undefined): Promise<void> => {
     await refreshArgument(runId, claimId, token);
     await setState({
-      ...(state.activeRunId === runId ? { activeRunId: null } : {}),
+      ...(state.stoppingRunId === runId ? { stoppingRunId: null } : {}),
       claimStates: updateClaimRuntime(state.claimStates, claimId, {
         status: capturedFingerprint !== state.parsedDocument?.claims.find(c => c.id === claimId)?.fingerprint ? 'stale' : outcomeToClaimStatus(outcome), runId, phase: 'complete',
-        lastMessage: `Run finished: ${outcome ?? 'cancelled'}`, outcome: parseOutcome(outcome), updatedAt: new Date().toISOString(),
+        lastMessage: outcome ? `Run finished: ${outcome}` : 'Stopped', outcome: parseOutcome(outcome), updatedAt: new Date().toISOString(),
       }),
     });
   };
@@ -447,6 +490,9 @@ function subscribeToRunEvents(runId: string, claimId: string, token: string | nu
             };
             if (event.phase === 'informalAudit') patch.informalAudit = updateInformalAudit(state.informalAudit, runId, claimId, event);
             await setState(patch);
+            // The desktop saves the steps as it goes, just after it reports on them.
+            // The terms are there once the statement is, which is when the faithfulness check begins.
+            if (event.phase === 'proofSteps' || event.phase === 'faithfulness') scheduleArgumentRefresh(runId, claimId, token);
           }
         } catch { /* Read durable run state before deciding whether to reconnect. */ }
         const response = await fetch(`${DESKTOP_URL}/v1/runs/${runId}`, { headers: authHeaders(token) }).catch(() => null);
@@ -465,13 +511,67 @@ function subscribeToRunEvents(runId: string, claimId: string, token: string | nu
   })();
 }
 
-/** Reads the step-by-step result of a finished run, when it has one. */
+const argumentRefreshes = new Map<string, ReturnType<typeof setTimeout>>();
+
+/** Events come in bursts; one read after each burst is enough. */
+function scheduleArgumentRefresh(runId: string, claimId: string, token: string | null): void {
+  if (argumentRefreshes.has(runId)) return;
+  argumentRefreshes.set(runId, setTimeout(() => {
+    argumentRefreshes.delete(runId);
+    void refreshArgument(runId, claimId, token);
+  }, 250));
+}
+
+async function loadArgument(claimId: string): Promise<void> {
+  const claim = state.claimStates.find((item) => item.claimId === claimId);
+  const token = await getBearerToken();
+  if (claim?.argumentRunId && state.arguments[claimId]?.runId !== claim.argumentRunId) {
+    await refreshArgument(claim.argumentRunId, claimId, token);
+  }
+  // The latest run may have been a formalization alone, with terms but no steps.
+  if (claim?.runId && claim.runId !== claim.argumentRunId && state.terms[claimId]?.runId !== claim.runId) {
+    await refreshArgument(claim.runId, claimId, token);
+  }
+}
+
+async function stopRun(runId: string): Promise<void> {
+  await setState({ stoppingRunId: runId });
+  const token = await getBearerToken();
+  const response = await fetch(`${DESKTOP_URL}/v1/runs/${runId}/stop`, { method: 'POST', headers: authHeaders(token) }).catch(() => null);
+  if (response?.ok) return;
+  await setState({
+    stoppingRunId: null,
+    // 409: it ended by itself in the meantime, and the run stream says how.
+    ...(response?.status === 409 ? {} : { error: 'Could not stop the check: the desktop app did not answer.' }),
+  });
+}
+
+/** Reads a run's terms and step-by-step result, when it has them: complete, or as far as it has got. */
 async function refreshArgument(runId: string, claimId: string, token: string | null): Promise<void> {
   const response = await fetch(`${DESKTOP_URL}/v1/runs/${runId}`, { headers: authHeaders(token) }).catch(() => null);
   if (!response?.ok) return;
   const result = RunResult.safeParse(await response.json().catch(() => null));
-  if (!result.success || !result.data.argument) return;
-  await setState({ latestArgument: { runId, claimId, argument: result.data.argument } });
+  if (!result.success) return;
+  const { argument, terms } = result.data;
+  // The paper, or the claim's latest check, may have changed while this was read.
+  const claim = state.claimStates.find((item) => item.claimId === claimId);
+  if (claim?.runId !== runId && claim?.argumentRunId !== runId) return;
+  const patch: Partial<ExtensionState> = {};
+  // An older run's terms fill in only until the latest one has some.
+  if (terms.length > 0 && (claim.runId === runId || !state.terms[claimId])) {
+    patch.terms = withLatest(state.terms, claimId, { runId, terms });
+  }
+  if (argument) {
+    patch.arguments = withLatest(state.arguments, claimId, { runId, argument });
+    patch.claimStates = updateClaimRuntime(state.claimStates, claimId, { argumentRunId: runId });
+  }
+  if (Object.keys(patch).length > 0) await setState(patch);
+}
+
+/** Adds a claim's entry as the newest, dropping the oldest beyond the limit. */
+function withLatest<T>(entries: Record<string, T>, claimId: string, entry: T): Record<string, T> {
+  const { [claimId]: _previous, ...others } = entries;
+  return Object.fromEntries([...Object.entries(others).slice(1 - MAX_ARGUMENTS), [claimId, entry]]);
 }
 
 function outcomeToClaimStatus(outcome: string | undefined): ExtensionClaimStatus {
@@ -488,7 +588,7 @@ function parseOutcome(outcome: string | undefined): ClaimRuntimeState['outcome']
   return parsed.success ? parsed.data : null;
 }
 
-async function jumpToSource(claimId: string, senderTabId: number | null): Promise<void> {
+async function jumpToSource(claimId: string, senderTabId: number | null, passage?: string, anywhere = false): Promise<void> {
   const claim = state.parsedDocument?.claims.find((item) => item.id === claimId);
   if (!claim) throw new Error(`Claim not found: ${claimId}`);
 
@@ -497,9 +597,27 @@ async function jumpToSource(claimId: string, senderTabId: number | null): Promis
 
   const message: BackgroundToContentMessage = {
     type: 'content.jumpToSource',
-    startOffset: claim.startOffset,
+    ...((passage ? (anywhere ? findInPaper(claim, passage) : findPassage(claim, passage)) : null) ?? { startOffset: claim.startOffset }),
   };
   await chrome.tabs.sendMessage(tabId, message);
+}
+
+/** Where a step's passage is in the document, or its proof if the passage cannot be found. */
+function findPassage(claim: ParsedClaim, passage: string): { startOffset: number; endOffset?: number } | null {
+  if (!claim.proof || !state.snapshot) return null;
+  const { startOffset, endOffset } = claim.proof;
+  const found = locatePassage(state.snapshot.documentText.slice(startOffset, endOffset), passage);
+  return found ? { startOffset: startOffset + found.start, endOffset: startOffset + found.end } : { startOffset };
+}
+
+/** Where the words that define a term are: in the claim if they are there, or else in the prose or definition they came from. */
+function findInPaper(claim: ParsedClaim, passage: string): { startOffset: number; endOffset: number } | null {
+  const text = state.snapshot?.documentText;
+  if (!text) return null;
+  const inClaim = locatePassage(text.slice(claim.startOffset, claim.endOffset), passage);
+  if (inClaim) return { startOffset: claim.startOffset + inClaim.start, endOffset: claim.startOffset + inClaim.end };
+  const found = locatePassage(text, passage);
+  return found ? { startOffset: found.start, endOffset: found.end } : null;
 }
 
 async function activeOverleafTabId(): Promise<number | null> {
@@ -578,6 +696,7 @@ function mergeDesktopClaimStatuses(
     next = updateClaimRuntime(next, claim.id, {
       status: status.claimFingerprint && status.claimFingerprint !== claim.fingerprint ? 'stale' : status.status,
       runId: status.runId,
+      argumentRunId: status.argumentRunId,
       phase: status.phase,
       lastMessage: status.message,
       outcome: status.outcome,
@@ -596,6 +715,7 @@ function normalizeClaimRuntime(
     claimId,
     status: previous?.status ?? 'pending',
     runId: previous?.runId ?? null,
+    argumentRunId: previous?.argumentRunId ?? null,
     phase: previous?.phase ?? null,
     lastMessage: previous?.lastMessage ?? null,
     outcome: previous?.outcome ?? null,

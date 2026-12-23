@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import type { BackgroundBroadcastMessage, ExtensionState } from '../shared/messages';
+import { setMacrosFrom } from './lib/latex';
 import { sendMessage } from './lib/messaging';
 import { ClaimDetail } from './views/ClaimDetail';
 import { ConnectView } from './views/ConnectView';
@@ -34,7 +35,18 @@ export function App() {
 
   const selectClaim = useCallback((claimId: string) => {
     setSelectedClaimId(claimId);
+    window.scrollTo(0, 0);
   }, []);
+
+  // An earlier check's steps are read when its claim is opened, not kept for
+  // every claim. The id is there only once the desktop has listed the claims.
+  const selectedRuntime = state?.claimStates.find((claim) => claim.claimId === selectedClaimId);
+  const savedRuns = [selectedRuntime?.argumentRunId, selectedRuntime?.runId].filter(Boolean).join(' ');
+  useEffect(() => {
+    if (selectedClaimId && savedRuns) void sendMessage({ type: 'sidepanel.loadArgument', claimId: selectedClaimId });
+  }, [selectedClaimId, savedRuns]);
+
+  setMacrosFrom(state?.snapshot?.documentText ?? null);
 
   if (!state) {
     return (
@@ -102,12 +114,16 @@ export function App() {
         state={state}
         onBack={() => setSelectedClaimId(null)}
         onSelect={selectClaim}
-        onVerify={(claimId, mode) => {
-          void sendMessage({ type: 'sidepanel.verifyClaim', claimId, mode }).then(loadState);
+        onVerify={(claimId, mode, resumeFromRunId) => {
+          void sendMessage({ type: 'sidepanel.verifyClaim', claimId, mode, ...(resumeFromRunId ? { resumeFromRunId } : {}) });
         }}
-        onJumpToSource={(claimId) => {
-          void sendMessage({ type: 'sidepanel.jumpToSource', claimId });
+        onStop={(runId) => {
+          void sendMessage({ type: 'sidepanel.stopRun', runId });
         }}
+        onJumpToSource={(claimId, passage, anywhere) => {
+          void sendMessage({ type: 'sidepanel.jumpToSource', claimId, ...(passage ? { passage } : {}), ...(anywhere ? { anywhere } : {}) });
+        }}
+        onOpenSettings={() => setView('settings')}
         onAcknowledge={(runId, reason) => {
           void sendMessage({
             type: 'sidepanel.acknowledgeInformalAudit',
@@ -126,9 +142,6 @@ export function App() {
       onSelect={selectClaim}
       onRefresh={() => void loadState()}
       onOpenSettings={() => setView('settings')}
-      onCreateProject={() => {
-        void sendMessage({ type: 'sidepanel.createProject' }).then(loadState);
-      }}
     />
   );
 }

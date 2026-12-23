@@ -15,13 +15,12 @@
     "explain": "tsx src/explain-report.ts"
   },
   "dependencies": {
-    "@lale/cache": "workspace:*",
     "@lale/document-parser": "workspace:*",
     "@lale/lean-runner": "workspace:*",
     "@lale/protocol": "workspace:*",
     "@lale/translator": "workspace:*",
     "better-sqlite3": "^13.0.0",
-    "zod": "^4.1.13"
+    "zod": "^4.6.7"
   },
   "devDependencies": {
     "@types/better-sqlite3": "^9.6.0",

@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { writeFile, unlink, mkdir } from 'node:fs/promises';
+import { writeFile, unlink, mkdir, readFile, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { homedir, totalmem } from 'node:os';
 import { randomUUID } from 'node:crypto';
@@ -8,6 +8,7 @@ export {
   fillObligation,
   sameObligation,
   containsObligation,
+  declarationsForPrompt,
   equivalenceObligation,
   fillEquivalence,
 } from './obligation.js';
@@ -27,6 +28,12 @@ export interface TrustViolation {
   name: string;
 }
 
+/** A name the compiled statement uses, and the library module it is from: null if this file declares it. */
+export interface LeanConstant {
+  name: string;
+  module: string | null;
+}
+
 export interface LeanCheckResult {
   status: 'ok' | 'error' | 'timeout' | 'blocked';
   diagnostics: LeanDiagnostic[];
@@ -34,7 +41,7 @@ export interface LeanCheckResult {
   elapsedMs: number;
   stdout: string;
   stderr: string;
-  certificate?: { declarationName: string; normalizedGoalTerm: string; axioms: string[] };
+  certificate?: { declarationName: string; normalizedGoalTerm: string; axioms: string[]; constants?: LeanConstant[] };
 }
 
 export interface LeanRunnerConfig {
@@ -224,7 +231,8 @@ function leanSpawnEnv(): NodeJS.ProcessEnv {
 
 // `<path>:<line>:<col>: <kind>: <message>`. The leading `.*?` is lazy so a
 // Windows drive letter does not eat the line number.
-const DIAGNOSTIC_LINE = /^.*?:(\d+):(\d+): (error|warning|info): ?(.*)$/;
+// Lean 4.33 tags some messages with a code: `error(lean.synthInstanceFailed): ...`.
+const DIAGNOSTIC_LINE = /^.*?:(\d+):(\d+): (error|warning|info)(?:\([^)\s]*\))?: ?(.*)$/;
 
 export function parseDiagnostics(output: string): LeanDiagnostic[] {
   const diagnostics: LeanDiagnostic[] = [];
@@ -250,8 +258,34 @@ export function parseDiagnostics(output: string): LeanDiagnostic[] {
   return diagnostics;
 }
 
+/**
+ * Calls `onTimeout` after `capMs` of time the computer was awake. A closed
+ * laptop suspends Lean along with everything else, but a plain timer counts
+ * the sleep: one closed for ten minutes failed the check of a finished proof,
+ * and lale set about paying for it again. A tick that comes back much later
+ * than asked was slept through, and counts only for what was asked.
+ */
+export function awakeTimeout(capMs: number, onTimeout: () => void, now: () => number = () => performance.now()): () => void {
+  const LATE_MS = 5_000;
+  let remaining = capMs;
+  let timer: NodeJS.Timeout;
+  const tick = (): void => {
+    const step = Math.min(1_000, remaining);
+    const from = now();
+    timer = setTimeout(() => {
+      const passed = now() - from;
+      remaining -= passed > step + LATE_MS ? step : Math.max(step, passed);
+      if (remaining <= 0) onTimeout();
+      else tick();
+    }, step);
+  };
+  tick();
+  return () => clearTimeout(timer);
+}
+
 /** Prefix of every message for a check that never reached Lean. Callers match on it. */
 export const LEAN_UNAVAILABLE = 'Lean could not run';
+const OUTPUT_LIMIT_MESSAGE = 'Lean output limit exceeded';
 
 export class LeanRunner {
   private readonly wallClockCapMs: number;
@@ -290,12 +324,13 @@ export class LeanRunner {
     const marker = `LALE_CERT_${nonce}:`;
     const checksDir = join(this.config.projectDir, 'Checks');
     const tmpFile = join(checksDir, `check_${nonce}.lean`);
+    const certFile = join(checksDir, `cert_${nonce}.json`);
 
     try {
       await mkdir(checksDir, { recursive: true });
       // The probe is harness-owned and appended only after the scan above, so
       // it cannot be what smuggles something past it.
-      const probe = name === undefined ? '' : certificateProbe(name, nonce);
+      const probe = name === undefined ? '' : certificateProbe(name, nonce, certFile);
       const preamble = name === undefined ? '' : 'import Lean\n';
       await writeFile(tmpFile, `${preamble}${source}\n${probe}`, 'utf8');
 
@@ -310,14 +345,15 @@ export class LeanRunner {
           return blockedResult(`${LEAN_UNAVAILABLE}: a file with no imports fails too, so the Lean install is broken; `
             + `reprovision it. ${canary.output || result.diagnostics.at(-1)?.message || ''}`);
         }
-        return result;
+        return withoutCertificate(result, marker);
       }
-      if (name === undefined || result.status !== 'ok') return result;
-      return applyCertificate(result, marker, name, options.allowTrustViolations ?? []);
+      if (name === undefined || result.status !== 'ok') return withoutCertificate(result, marker);
+      return applyCertificate(result, marker, await readCertificate(certFile), name, options.allowTrustViolations ?? []);
     } catch (error) {
       return blockedResult(`Lean harness error: ${String(error)}`);
     } finally {
       await unlink(tmpFile).catch(() => undefined);
+      await unlink(certFile).catch(() => undefined);
     }
   }
 
@@ -407,15 +443,15 @@ export class LeanRunner {
       child.stdout.on('data', (chunk: Buffer) => append(chunk, 'stdout'));
       child.stderr.on('data', (chunk: Buffer) => append(chunk, 'stderr'));
 
-      const timer = setTimeout(() => {
+      const stopTimer = awakeTimeout(wallClockCapMs, () => {
         timedOut = true;
         kill();
-      }, wallClockCapMs);
+      });
 
       child.on('error', (error) => { spawnError = error; });
 
       child.on('close', (code, signal) => {
-        clearTimeout(timer);
+        stopTimer();
         const diagnostics = parseDiagnostics(`${stdout}\n${stderr}`);
         let status: LeanCheckResult['status'] = 'ok';
 
@@ -454,7 +490,7 @@ export class LeanRunner {
           diagnostics.push({
             kind: 'error',
             message: outputExceeded
-              ? 'Lean output limit exceeded'
+              ? OUTPUT_LIMIT_MESSAGE
               : `Lean exited with code ${code}, signal ${signal ?? 'none'}: ${stderr.slice(0, 2000)}`,
           });
         } else if (diagnostics.some((d) => d.kind === 'error')) {
@@ -510,7 +546,49 @@ export class LeanRunner {
 
 const TRUSTED_AXIOMS = ['propext', 'Classical.choice', 'Quot.sound'];
 
-function certificateProbe(declarationName: string, nonce: string): string {
+// The goal is printed on one line. At Lean's default width of 120 a nested
+// statement is mostly indentation: a research lemma's goal came to 2.8 MB at
+// width 120 and 0.48 MB flat, the same text without the whitespace, and the
+// former overran the output cap, so a statement Lean accepted was reported as
+// an error. Changing the printing changes every goal string, so proofs cached
+// under the old format miss rather than match.
+//
+// Binder names are erased before printing. They are not part of what a
+// proposition says (bound variables are de Bruijn indices; binder info, which
+// is, is kept), and an anonymous instance binder such as `[Field K]` is named
+// after the module being checked, `Checks.check_<nonce>`. Every check is a new
+// file, so with names kept the same statement checked twice never had the same
+// goal, and a complete proof of a step was refused as a different theorem.
+//
+// A side proof inside a statement (`⟨i, by omega⟩`) is stored as a lemma of its
+// own, `<theorem>._proof_1`, and Lean reuses an earlier theorem's lemma when it
+// proves the same thing. So the name depends on which declarations come first,
+// and a complete proof of a step was refused because the step before it had the
+// same side proof. Such a lemma is printed as the proposition it proves: Lean
+// holds any two proofs of one proposition equal, so nothing that could tell two
+// statements apart is lost. This is done only for theorems, never definitions,
+// whose value is part of the statement.
+//
+// The payload goes to a file, not to Lean's output: a research step's goal can
+// run past the 1 MB output cap even flat, and the cap exists to stop runaway
+// diagnostics, not to bound how large a statement may be. Only the probe can
+// write it: the trust scan refuses `IO`, `run_cmd` and `Lean` in checked
+// source, so nothing the source does can produce or alter the file.
+const FLAT_WIDTH = 1_000_000_000;
+const CERTIFICATE_CAP_BYTES = 64 * 1024 * 1024;
+
+async function readCertificate(path: string): Promise<string | null> {
+  try {
+    const { size } = await stat(path);
+    if (size > CERTIFICATE_CAP_BYTES) return null;
+    return await readFile(path, 'utf8');
+  } catch {
+    return null;
+  }
+}
+
+function certificateProbe(declarationName: string, nonce: string, certPath: string): string {
+  if (/["\\\n]/.test(certPath)) throw new Error('Certificate path cannot be written into Lean source');
   // Namespaced names must be rebuilt component by component: `mkSimple` on a
   // dotted string yields one atom containing a dot, which no constant has.
   // `isLeanDeclarationName` admits no quote or backslash, so each component is
@@ -521,29 +599,67 @@ run_cmd do
   let declName := [${components}].foldl Lean.Name.mkStr Lean.Name.anonymous
   let info ← Lean.getConstInfo declName
   let axioms ← Lean.collectAxioms declName
+  let env ← Lean.getEnv
+  let sideProof? (e : Lean.Expr) : Option Lean.Expr := do
+    let .const (.str _ last) us := e | none
+    guard (last.startsWith "_proof_")
+    let .thmInfo side ← env.find? e.constName! | none
+    return .app (.const \`lale.proofOf []) (side.type.instantiateLevelParams side.levelParams us)
+  let goal ← Lean.Elab.Command.liftCoreM <| Lean.Core.transform info.type
+    (pre := fun e => pure <| match sideProof? e with | some e' => .visit e' | none => .continue)
+    (post := fun e => pure <| .done <|
+    match e with
+    | .forallE _ t b bi => .forallE .anonymous t b bi
+    | .lam _ t b bi => .lam .anonymous t b bi
+    | .letE _ t v b nd => .letE .anonymous t v b nd
+    | e => e)
+  -- What the statement is made of. A definition's meaning is in its body, and
+  -- in the helpers declared beside it; a theorem's is in its type alone.
+  let parts (i : Lean.ConstantInfo) : List Lean.Name :=
+    i.type.getUsedConstants.toList ++ match i with
+      | .defnInfo d => d.value.getUsedConstants.toList
+      | .inductInfo d => d.ctors
+      | _ => []
+  let isDefinition := match info with | .defnInfo _ | .inductInfo _ => true | _ => false
+  let mut queue := if isDefinition then parts info else info.type.getUsedConstants.toList
+  let mut seen : Lean.NameSet := {}
+  let mut constants : Array Lean.Json := #[]
+  while !queue.isEmpty do
+    let name := queue.head!
+    queue := queue.tail!
+    if seen.contains name then continue
+    seen := seen.insert name
+    let home := (env.getModuleIdxFor? name).bind fun i => env.header.moduleNames[i.toNat]?
+    constants := constants.push <| Lean.Json.mkObj [
+      ("name", Lean.Json.str name.toString),
+      ("module", match home with | some m => Lean.Json.str m.toString | none => Lean.Json.null)]
+    if isDefinition && home.isNone then
+      if let some i := env.find? name then queue := parts i ++ queue
   let payload := Lean.Json.mkObj [
-    ("goal", Lean.Json.str (repr info.type).pretty),
+    ("constants", Lean.Json.arr constants),
+    ("goal", Lean.Json.str ((repr goal).pretty ${FLAT_WIDTH})),
     ("axioms", Lean.toJson (axioms.toList.map Lean.Name.toString))]
-  Lean.logInfo ("LALE_CERT_${nonce}:" ++ payload.compress)
+  IO.FS.writeFile ${JSON.stringify(certPath)} payload.compress
+  Lean.logInfo "LALE_CERT_${nonce}:file"
 `;
 }
 
 function applyCertificate(
   result: LeanCheckResult,
   marker: string,
+  certificateText: string | null,
   declarationName: string,
   allowTrustViolations: string[],
 ): LeanCheckResult {
-  const line = result.stdout.split('\n').find((candidate) => candidate.includes(marker));
-  if (!line) {
+  if (certificateText === null || !result.stdout.includes(marker)) {
     // Lean succeeded but the declaration is not there under that name, so there
     // is nothing to attest. Never treat that as a pass.
     return { ...result, status: 'blocked', diagnostics: [certificateError('Missing')] };
   }
 
-  let payload: { goal: string; axioms: string[] };
+  let payload: { goal: string; axioms: string[]; constants?: unknown };
   try {
-    payload = JSON.parse(line.slice(line.indexOf(marker) + marker.length)) as typeof payload;
+    payload = JSON.parse(certificateText) as typeof payload;
     if (
       typeof payload.goal !== 'string'
       || !Array.isArray(payload.axioms)
@@ -578,10 +694,44 @@ function applyCertificate(
       declarationName,
       normalizedGoalTerm: payload.goal,
       axioms: payload.axioms,
+      ...(Array.isArray(payload.constants) ? { constants: payload.constants.filter(isLeanConstant) } : {}),
     },
     // The marker is harness plumbing, not something a caller should see.
     diagnostics: result.diagnostics.filter((d) => !d.message.includes(marker)),
   };
+}
+
+/**
+ * A failed check still ran the probe, so its output can carry the certificate
+ * line, glued by the diagnostic parser onto whatever message preceded it. That
+ * line is harness plumbing and can be as large as the statement's goal term;
+ * callers feed diagnostics back to a model, so it must not reach them.
+ */
+function withoutCertificate(result: LeanCheckResult, marker: string): LeanCheckResult {
+  const printed = result.stdout.includes(marker);
+  if (!printed && !result.diagnostics.some((d) => d.message.includes(marker))) return result;
+  const diagnostics: LeanDiagnostic[] = [];
+  for (const diagnostic of result.diagnostics) {
+    const at = diagnostic.message.indexOf(marker);
+    if (at >= 0) {
+      const message = diagnostic.message.slice(0, at).trimEnd();
+      if (message) diagnostics.push({ ...diagnostic, message });
+    } else if (printed && diagnostic.message === OUTPUT_LIMIT_MESSAGE) {
+      diagnostics.push({
+        ...diagnostic,
+        message: `${OUTPUT_LIMIT_MESSAGE} while printing the kernel certificate: the elaborated statement is too large to read back.`,
+      });
+    } else {
+      diagnostics.push(diagnostic);
+    }
+  }
+  const stdout = result.stdout.split('\n').filter((line) => !line.includes(marker)).join('\n');
+  return { ...result, diagnostics, stdout };
+}
+
+function isLeanConstant(value: unknown): value is LeanConstant {
+  const c = value as LeanConstant | null;
+  return typeof c?.name === 'string' && (c.module === null || typeof c.module === 'string');
 }
 
 function certificateError(kind: 'Missing' | 'Invalid'): LeanDiagnostic {

@@ -4,7 +4,7 @@ import { join, relative, sep } from 'node:path';
 // ---------------------------------------------------------------------------
 // Mathlib declaration search
 //
-// Premise selection is the step the one-shot proposer never had: a model that
+// Premise selection matters because a model that
 // half-remembers a lemma name guesses, Lean says "unknown identifier", and the
 // attempt is spent. Here the agent can look first.
 //

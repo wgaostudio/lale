@@ -7,7 +7,7 @@
   "scripts": {
     "build": "node build.mjs",
     "start": "pnpm build && electron dist/main.cjs",
-    "dist": "pnpm build && electron-builder --mac dmg",
+    "dist": "pnpm build && electron-builder --mac",
     "typecheck": "tsc -p tsconfig.json --noEmit"
     
   },
@@ -29,8 +29,15 @@
     "appId": "com.lale.desktop",
     "productName": "lale",
     "files": [
-      "dist/**/*",
-      "package.json"
+      "dist/*.cjs",
+      "package.json",
+      "!node_modules/!(better-sqlite3|keytar)/**",
+      "!node_modules/keytar/node_modules/**",
+      "!node_modules/better-sqlite3/{deps,src}/**",
+      "!node_modules/better-sqlite3/prebuilds/!(darwin-arm64.node)"
+    ],
+    "electronLanguages": [
+      "en"
     ],
     "directories": {
       "output": "release"
@@ -42,8 +49,15 @@
           "arch": [
             "arm64"
           ]
+        },
+        {
+          "target": "zip",
+          "arch": [
+            "arm64"
+          ]
         }
       ],
+      "artifactName": "lale-${version}-${arch}.${ext}",
       "category": "public.app-category.developer-tools",
       "identity": null,
       "extendInfo": {
@@ -53,6 +67,7 @@
     "dmg": {
       "title": "lale"
     },
+    "afterPack": "./after-pack.cjs",
     "asar": false,
     "npmRebuild": false
   }

@@ -21,6 +21,8 @@ export interface AccountBalance {
 }
 
 const PRICING_TTL_MS = 24 * 60 * 60 * 1000;
+/** A proof check cannot start without prices, so a failed lookup is soon tried again. */
+const PRICING_RETRY_MS = 60 * 1000;
 const BALANCE_TTL_MS = 60 * 1000;
 const REQUEST_TIMEOUT_MS = 10_000;
 
@@ -60,7 +62,7 @@ export async function getModelPricing(baseUrl: string | null, modelId: string): 
     // Offline or rate limited; fall through to null and retry after the TTL.
   }
 
-  pricingCache.set(modelId, { value: pricing, expiresAt: Date.now() + PRICING_TTL_MS });
+  pricingCache.set(modelId, { value: pricing, expiresAt: Date.now() + (pricing ? PRICING_TTL_MS : PRICING_RETRY_MS) });
   return pricing;
 }
 

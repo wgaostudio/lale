@@ -6,18 +6,15 @@ import {
   parseLatexDocument,
   type ParsedDocument,
 } from '@lale/document-parser';
-import { LeanCheckCache, deriveCacheKey, type CacheKey } from '@lale/cache';
 import { LeanRunner, containsObligation } from '@lale/lean-runner';
-import { RunBudget, ModelClient, informalAudit as runInformalAudit } from '@lale/translator';
+import { RunBudget, ModelClient, informalAudit as runInformalAudit, type TokenPricing } from '@lale/translator';
 import type { VerificationOutcome, RunPhase } from '@lale/protocol';
 import type { AuditRunRow, ProviderConfigRow } from '../db.js';
 import {
   buildAuditGraph,
   selectReachableContext,
-  buildEnvironmentFingerprint,
   formatDependencyDeclarations,
   type NormalizedClaimContext,
-  type ResolvedDependency,
 } from './context.js';
 import {
   composeLeanFile,
@@ -26,19 +23,24 @@ import {
   type FormalizeProgressEvent,
   type StatementAttempt,
 } from './formalize.js';
+import { describeUnsourced, isUnsourced, resolveTerms } from './terms.js';
 import { checkDefinitionFaithfulness, checkFaithfulness } from './faithfulness.js';
-import { runProposer, type ProposerResult } from './proposer.js';
 import { ACCEPTABLE_FAITHFULNESS, runFinalGate } from './gate.js';
-import { AGENT_BUDGET_PRESETS, checkProofSkeleton } from './proof-steps.js';
+import {
+  AGENT_BUDGET_PRESETS,
+  checkProofSkeleton,
+  ProofStepsInterruptedError,
+  type ProofSkeletonResult,
+} from './proof-steps.js';
 import type { AgentEvent } from './agent/prover.js';
 import type { InheritedAssumption } from './context.js';
 import { mathlibSourceRoot } from './agent/mathlib-search.js';
-import { validateCachedProof } from './cache-proof.js';
 import { extractLeanImports, getMathlibImportIndex } from './mathlib-index.js';
-import { ProverOptions, type VerificationMode } from '@lale/protocol';
+import { DEFAULT_RUN_CAP_USD, ProverOptions, type VerificationMode } from '@lale/protocol';
 import { getAccountBalance, getModelPricing, formatUsd } from '../pricing.js';
 import { withHeartbeat } from './heartbeat.js';
 import { sha256 } from './hash.js';
+import { readPriorArgument, readPriorFaithfulness } from '../argument.js';
 
 // ---------------------------------------------------------------------------
 // Key storage (keytar only — keys are entered in the extension settings UI)
@@ -157,7 +159,10 @@ function updateClaimStatusCacheForOutcome(
   auditRunId: string,
   outcome: VerificationOutcome,
 ): void {
-  const statusCache = claimStatusForOutcome(outcome);
+  setClaimStatusCache(db, auditRunId, claimStatusForOutcome(outcome));
+}
+
+function setClaimStatusCache(db: Database, auditRunId: string, statusCache: string): void {
   db.prepare(
     `UPDATE claim_identities
      SET statusCache = ?
@@ -251,6 +256,7 @@ async function preflightCost(
   db: Database,
   config: PipelineConfig,
   budget: RunBudget,
+  mode: VerificationMode,
   emit: EventEmitter,
 ): Promise<boolean> {
   const proposerRow = db
@@ -292,9 +298,27 @@ async function preflightCost(
   emit(
     'selectContext',
     'info',
-    `Cost ceiling for this run: ${formatUsd(worstCaseUsd)} (${budget.cap} tokens at ${formatUsd(pricing.completion * 1_000_000)}/M output)${balanceNote}`,
+    `Cost ceiling for this run${mode === 'proofSkeleton' ? ', not counting the step prover, which is billed on top' : ''}: ${formatUsd(worstCaseUsd)} (${budget.cap} tokens at ${formatUsd(pricing.completion * 1_000_000)}/M output)${balanceNote}`,
   );
   return true;
+}
+
+/** The step prover's model and its prices, or why it cannot run: without prices its spend has no bound. */
+async function pricedProver(
+  db: Database,
+  config: PipelineConfig,
+  chosenModel: string | undefined,
+  runPricing: TokenPricing | null,
+): Promise<{ model: string; pricing: TokenPricing } | string> {
+  const row = db
+    .prepare('SELECT * FROM model_provider_configs WHERE providerConfigId = ?')
+    .get(config.proposerConfigId) as ProviderConfigRow | undefined;
+  if (!row) return `Provider config not found: ${config.proposerConfigId}`;
+  const model = chosenModel ?? row.modelId;
+  const pricing = (model === row.modelId ? runPricing : null) ?? await getModelPricing(row.baseUrl, model);
+  return pricing ? { model, pricing }
+    : `No price found for model "${model}", so what checking the proof costs cannot be limited, and the proof was not checked. `
+      + 'Either the price list at openrouter.ai could not be reached, or it does not list this model (see openrouter.ai/models).';
 }
 
 async function buildModelClient(
@@ -543,7 +567,7 @@ export interface PipelineInput {
   parsedDocumentFingerprint: string;
   parserVersion: string;
   leanProjectDir: string;
-  mode?: VerificationMode;
+  mode: VerificationMode;
   prover?: ProverOptions;
 }
 
@@ -606,7 +630,7 @@ export async function runPipeline(
     auditRunId,
     input.projectId,
     input.requestId,
-    input.mode ?? 'full',
+    input.mode,
     input.prover ? JSON.stringify(input.prover) : null,
     startedAt,
     config.leanVersion,
@@ -620,6 +644,40 @@ export async function runPipeline(
   void executePipeline(db, auditRunId, input, config, startedAt);
 
   return auditRunId;
+}
+
+/** Runs in progress, by id, so a request can stop one. */
+const activeRuns = new Map<string, AbortController>();
+
+/**
+ * Stops a run. A model request already sent is billed whether or not anyone
+ * waits for it, so the run ends when that request returns, with its finished
+ * steps saved for a later run to continue from. False if it is not running.
+ */
+export function stopRun(db: Database, auditRunId: string): boolean {
+  const controller = activeRuns.get(auditRunId);
+  if (controller) {
+    if (!controller.signal.aborted) {
+      controller.abort();
+      const row = db.prepare('SELECT phase FROM audit_runs WHERE auditRunId = ?').get(auditRunId) as { phase: RunPhase | null } | undefined;
+      makeEventEmitter(db, auditRunId)(row?.phase ?? 'complete', 'info', 'Stopping once the request in progress returns');
+    }
+    return true;
+  }
+  // Paused on an advisory: nothing is executing, so there is nothing to wait for.
+  const paused = db.prepare("SELECT startedAt FROM audit_runs WHERE auditRunId = ? AND status = 'paused'")
+    .get(auditRunId) as { startedAt: string } | undefined;
+  if (!paused) return false;
+  markStopped(db, auditRunId, paused.startedAt);
+  return true;
+}
+
+function markStopped(db: Database, auditRunId: string, startedAt: string): void {
+  updateRunStatus(db, auditRunId, 'cancelled', 'complete', undefined, new Date().toISOString(),
+    Date.now() - new Date(startedAt).getTime());
+  setClaimStatusCache(db, auditRunId, 'pending');
+  makeEventEmitter(db, auditRunId)('complete', 'info', 'Run stopped');
+  emitSse(auditRunId, 'complete', { auditRunId, status: 'cancelled' });
 }
 
 export async function acknowledgeInformalAudit(
@@ -694,6 +752,9 @@ async function executePipeline(
   const emit = makeEventEmitter(db, auditRunId);
   const budget = new RunBudget(config.tokenBudgetCap,
     options.initialTokenUsage?.inputTokens ?? 0, options.initialTokenUsage?.outputTokens ?? 0);
+  const controller = new AbortController();
+  activeRuns.set(auditRunId, controller);
+  budget.signal = controller.signal;
 
   const finish = (outcome: VerificationOutcome, phase: RunPhase = 'complete'): void => {
     const finishedAt = new Date().toISOString();
@@ -785,24 +846,24 @@ async function executePipeline(
       return;
     }
 
-    // A claim proved only given cited results cannot support an unconditional
-    // proof. Check proof steps carries the assumptions forward; Verify cannot.
-    const conditionalDependencies = context.resolvedDependencies.filter((d) => d.assumes?.length);
-    if (conditionalDependencies.length > 0 && input.mode === 'full') {
-      emit(
-        'selectContext',
-        'warning',
-        `Cites claims proved only given cited results (${conditionalDependencies.map((d) => d.label).join(', ')}). `
-        + 'Use Check proof steps, which carries those assumptions into this claim.',
-      );
-      finish('dependencyMissing', 'selectContext');
+    // Both stops below come before the first paid request.
+    if (targetNeedsProof && !context.proofText?.trim()) {
+      emit('selectContext', 'error', 'No proof found after this claim. Write one in a proof environment right after it, or use Formalize only.');
+      finish('malformedProof', 'selectContext');
       return;
     }
 
     // ── Cost preflight ───────────────────────────────────────────────────
     // Priced before the first request, so an underfunded account is told now
     // rather than after three quarters of a run has been paid for.
-    if (!(await preflightCost(db, config, budget, emit))) {
+    if (!(await preflightCost(db, config, budget, input.mode, emit))) {
+      finish('verificationBlocked', 'selectContext');
+      return;
+    }
+
+    const prover = targetNeedsProof ? await pricedProver(db, config, input.prover?.model, budget.pricing ?? null) : null;
+    if (typeof prover === 'string') {
+      emit('selectContext', 'error', prover);
       finish('verificationBlocked', 'selectContext');
       return;
     }
@@ -818,12 +879,18 @@ async function executePipeline(
       wallClockCapMs: config.wallClockCapMs,
     });
 
-    // Both widen if a proof-skeleton run establishes the author's steps: from
-    // that point the steps are part of the claim's environment.
-    let proposerContext = context;
-    let depDecls = formatDependencyDeclarations(context.resolvedDependencies);
-    /** Set when proof-steps mode proved the theorem from the author's steps. */
-    let composedProof: string | null = null;
+    const depDecls = formatDependencyDeclarations(context.resolvedDependencies);
+
+    // Resume from an earlier Check proof steps run of this claim. Refused
+    // outright when that run cannot serve: a resume that silently started
+    // over would spend what the author asked to save.
+    const resumeFrom = input.mode === 'proofSkeleton' ? input.prover?.resumeFromRunId : undefined;
+    const priorRun = resumeFrom ? readPriorArgument(db, resumeFrom, input.projectId, targetClaim.label ?? null) : null;
+    if (typeof priorRun === 'string') {
+      emit('selectContext', 'error', `Cannot resume: ${priorRun}`);
+      finish('verificationBlocked', 'selectContext');
+      return;
+    }
 
     // ── §3.5 Informal advisory audit ─────────────────────────────────────
     if (targetNeedsProof && !options.skipInformalAudit) {
@@ -947,7 +1014,32 @@ async function executePipeline(
         : undefined,
     );
 
-    const formalized = targetIsTheorem
+    // The frozen statement of the run being resumed, if the claim's statement
+    // is unchanged and it still checks: the reused steps were stated against
+    // it, and composition has to reach the theorem they were stated for.
+    const reusedFrozen = targetIsTheorem && priorRun?.frozen && priorRun.statement === targetClaim.statement
+      ? await (async () => {
+          const frozenPrior = priorRun.frozen!;
+          const check = await runner.check(composeLeanFile(depDecls, frozenPrior.leanSource),
+            { allowTrustViolations: ['sorry'], declarationName: frozenPrior.theoremName });
+          if (check.status !== 'ok' || !check.certificate) {
+            emit('formalizeStatement', 'warning', `The frozen statement of run ${priorRun.prior.runId} no longer checks; formalizing afresh`);
+            return null;
+          }
+          emit('formalizeStatement', 'info', `Statement carried over from run ${priorRun.prior.runId}, rechecked in Lean`);
+          return {
+            ok: true as const, artifactKind: 'theorem' as const, theoremName: frozenPrior.theoremName,
+            leanSource: frozenPrior.leanSource, terms: frozenPrior.terms, sourceHash: sha256(frozenPrior.leanSource),
+            ...(check.certificate.constants ? { constants: check.certificate.constants } : {}),
+            normalizedGoalTerm: check.certificate.normalizedGoalTerm, attempts: [], totalUsage: { inputTokens: 0, outputTokens: 0 },
+          };
+        })()
+      : null;
+    if (priorRun && targetIsTheorem && priorRun.statement !== targetClaim.statement) {
+      emit('formalizeStatement', 'info', `The statement changed since run ${priorRun.prior.runId}; formalizing afresh`);
+    }
+
+    const formalized = reusedFrozen ?? (targetIsTheorem
       ? await formalizeAndCheck(
           formalizerClient,
           runner,
@@ -963,7 +1055,7 @@ async function executePipeline(
           config.leanVersion,
           config.mathlibRevision,
           { onAttempt: onFormalizationAttempt, onProgress: onFormalizationProgress, mathlibImportIndex },
-        );
+        ));
 
     if (!formalized.ok) {
 
@@ -1006,6 +1098,9 @@ async function executePipeline(
       );
     }
 
+    const termMeanings = resolveTerms(formalized.terms, {
+      context, doc, documentText: input.documentText, leanSource: formalized.leanSource, constants: formalized.constants, carriedOver: reusedFrozen !== null,
+    });
     const frozenHeaderId = randomUUID();
     db.prepare(
       `INSERT INTO frozen_headers (frozenHeaderId, auditRunId, theoremName, sourceHash, artifactsJson)
@@ -1019,7 +1114,8 @@ async function executePipeline(
         normalizedGoalTerm: formalized.normalizedGoalTerm,
         artifactKind: formalized.artifactKind,
         leanSource: formalized.leanSource,
-        termMap: formalized.termMap,
+        terms: formalized.terms,
+        termMeanings,
       }),
     );
 
@@ -1028,13 +1124,32 @@ async function executePipeline(
       'info',
       `${artifactLabel} formalized: ${formalized.theoremName}`,
     );
+    // A finding for the author, not a failure: the run goes on with the chosen meaning.
+    const unsourced = termMeanings.filter(isUnsourced);
+    if (unsourced.length > 0) {
+      emit('formalizeStatement', 'warning', describeUnsourced(unsourced), { terms: unsourced });
+    }
 
     // ── §3.8 Faithfulness check ──────────────────────────────────────────
     emit('faithfulness', 'info', 'Running faithfulness checks');
     updateRunStatus(db, auditRunId, 'running', 'faithfulness');
     checkBudget(budget);
 
-    const faithfulness = await withHeartbeat(
+    // Everything the verdict was reached from. A resumed run with the same key
+    // would ask the same question again: ten minutes and over a dollar each.
+    const faithfulnessKey = sha256(JSON.stringify([
+      formalized.leanSource, context.statementText, context.ambientContext, context.resolvedDependencies,
+      config.leanVersion, config.mathlibRevision,
+    ]));
+    const carriedFaithfulness = reusedFrozen && priorRun
+      ? readPriorFaithfulness(db, priorRun.prior.runId, auditRunId, faithfulnessKey)
+      : null;
+    if (carriedFaithfulness) {
+      emit('faithfulness', 'info',
+        `Faithfulness checks carried over from run ${priorRun!.prior.runId}: same Lean statement, claim, context and dependencies`);
+    }
+
+    const faithfulness = carriedFaithfulness ?? await withHeartbeat(
       () => targetIsTheorem
       ? checkFaithfulness(
           auxiliaryClient,
@@ -1089,6 +1204,7 @@ async function executePipeline(
         tier: faithfulness.roundtripTier,
         evidence: faithfulness.roundtripEvidence,
         s2Source: faithfulness.s2Source,
+        key: faithfulnessKey,
       }),
     );
 
@@ -1136,68 +1252,102 @@ async function executePipeline(
     emit('freezeHeader', 'info', `Header frozen: ${formalized.theoremName}`);
 
     // ── Proof skeleton: check the author's argument, not just the theorem ──
-    if (targetNeedsProof && input.mode === 'proofSkeleton') {
+    if (prover) {
       emit('proofSteps', 'info', "Formalizing the author's proof, step by step");
       updateRunStatus(db, auditRunId, 'running', 'proofSteps');
 
-      // The agent needs prices to budget in dollars. Without them (a local
-      // provider, an offline price list) steps fall back to the one-shot path.
-      // Its client has its own ledger: an agent re-sends its whole history
-      // each turn, which the run's token cap was never sized for. The agent's
-      // dollar ceilings are what bound its spend.
-      const proposerRow = db
-        .prepare('SELECT * FROM model_provider_configs WHERE providerConfigId = ?')
-        .get(config.proposerConfigId) as ProviderConfigRow | undefined;
-      const proverModel = input.prover?.model ?? proposerRow?.modelId ?? null;
-      const preset = AGENT_BUDGET_PRESETS[input.prover?.budget ?? 'standard'];
-      const proverPricing = proverModel && proposerRow
-        ? (proverModel === proposerRow.modelId ? budget.pricing : null)
-          ?? await getModelPricing(proposerRow.baseUrl, proverModel)
-        : null;
-      const agentConfig = proverPricing && proverModel
-        ? {
-            client: await buildModelClient(db, config.proposerConfigId,
-              new RunBudget(AGENT_LEDGER_TOKEN_CAP, 0, 0, AGENT_LEDGER_MAX_CALLS), emit, auditRunId, proverModel),
-            pricing: proverPricing,
-            stepBudget: preset.step,
-            compositionBudget: preset.composition,
-            citationBudget: preset.citation,
-            maxTurnsPerStep: preset.maxTurnsPerStep,
-            mathlibRoot: mathlibSourceRoot(input.leanProjectDir),
-            onEvent: (scope: string, event: AgentEvent) => {
-              if (event.type === 'turn' && event.turn % AGENT_TURN_EVENT_EVERY !== 0) return;
-              if (event.type === 'tool') return;
-              emit('proofSteps', event.type === 'pushback' ? 'warning' : 'info', describeAgentEvent(scope, event), { scope, ...event });
-            },
-          }
-        : undefined;
-      if (agentConfig) {
-        emit('proofSteps', 'info',
-          `Prover: ${proverModel}, ${input.prover?.budget ?? 'standard'} budget (up to ${formatUsd(preset.step.ceilingUsd)} a step)`);
-      }
-      // No price on OpenRouter almost always means a model ID OpenRouter does
-      // not list (a new model under a guessed name). Falling back to the
-      // one-shot prover would spend the run on a far weaker prover without
-      // saying so; stop and say why instead. Other providers never had prices,
-      // and keep the one-shot path.
-      const onOpenRouter = (() => {
-        try { return new URL(proposerRow?.baseUrl ?? '').hostname === 'openrouter.ai'; } catch { return false; }
-      })();
-      if (!agentConfig && proverModel && (onOpenRouter || input.prover?.model)) {
-        emit('proofSteps', 'error',
-          `OpenRouter lists no price for model "${proverModel}", so its spend cannot be bounded. The model ID is probably wrong `
-          + 'or not yet listed (see openrouter.ai/models), or the price list could not be fetched. Stopping rather than '
-          + 'falling back to the much weaker one-shot prover.');
-        finish('verificationBlocked');
-        return;
-      }
-      if (!agentConfig) emit('proofSteps', 'info', 'Model prices unavailable for this provider; steps get the one-shot prover');
+      // The agent has its own ledger: it re-sends its whole history each turn,
+      // which the run's token cap was never sized for. Its dollar ceilings are
+      // what bound its spend.
+      const basePreset = AGENT_BUDGET_PRESETS[input.prover?.budget ?? 'standard'];
+      const stepCeiling = input.prover?.stepCeilingUsd;
+      const preset = stepCeiling === undefined ? basePreset : {
+        ...basePreset,
+        step: { ceilingUsd: stepCeiling, floorUsd: Math.min(basePreset.step.floorUsd, stepCeiling) },
+        // Composing many steps costs as much as proving one.
+        composition: { ...basePreset.composition, ceilingUsd: Math.max(basePreset.composition.ceilingUsd, stepCeiling) },
+      };
+      const agentLedger = new RunBudget(AGENT_LEDGER_TOKEN_CAP, 0, 0, AGENT_LEDGER_MAX_CALLS);
+      agentLedger.signal = controller.signal;
+      const agentConfig = {
+        signal: controller.signal,
+        client: await buildModelClient(db, config.proposerConfigId,
+          agentLedger, emit, auditRunId, prover.model),
+        pricing: prover.pricing,
+        stepBudget: preset.step,
+        compositionBudget: preset.composition,
+        citationBudget: preset.citation,
+        maxTurnsPerStep: preset.maxTurnsPerStep,
+        ...(input.prover?.runCapUsd !== undefined ? { runCapUsd: input.prover.runCapUsd } : {}),
+        mathlibRoot: mathlibSourceRoot(input.leanProjectDir),
+        onEvent: (scope: string, event: AgentEvent) => {
+          if (event.type === 'turn' && event.turn % AGENT_TURN_EVENT_EVERY !== 0) return;
+          if (event.type === 'tool') return;
+          emit('proofSteps', event.type === 'pushback' ? 'warning' : 'info', describeAgentEvent(scope, event), { scope, ...event });
+        },
+      };
+      emit('proofSteps', 'info',
+        `Prover: ${prover.model}, ${input.prover?.budget ?? 'standard'} budget (up to ${formatUsd(preset.step.ceilingUsd)} a step`
+        + `${input.prover?.runCapUsd !== undefined ? `, ${formatUsd(input.prover.runCapUsd)} for the run` : ''})`);
+
+      // Rewrites the run's rows, so it can be called after every step.
+      const saveArgument = db.transaction((skeleton: ProofSkeletonResult): void => {
+        db.prepare('DELETE FROM proof_steps WHERE auditRunId = ?').run(auditRunId);
+        db.prepare(
+          `INSERT OR REPLACE INTO proof_arguments (auditRunId, citationsJson, compositionJson, agentSpendUsd, createdAt)
+           VALUES (?, ?, ?, ?, ?)`,
+        ).run(
+          auditRunId,
+          JSON.stringify(skeleton.citations.map(({ idx, name, statement, sourceText, status, reason, leanSource, backtranslation, leanName, inheritedFrom }) =>
+            ({ idx, name, statement, sourceText, status, reason, leanSource, backtranslation, leanName, inheritedFrom: inheritedFrom ?? null }))),
+          JSON.stringify({
+            status: skeleton.composition.status,
+            conditionalOn: skeleton.composition.conditionalOn,
+            // What a claim citing this one inherits, if it passes conditionally.
+            assumptions: skeleton.citations
+              .filter((c) => skeleton.composition.conditionalOn.includes(c.leanName))
+              .map((c) => ({ leanName: c.leanName, name: c.name, statement: c.statement, ...(c.inheritedFrom ? { from: c.inheritedFrom } : {}) })),
+            closedBy: skeleton.composition.closedBy,
+            report: skeleton.composition.report,
+            diagnostics: skeleton.composition.diagnostics,
+            proverModel: prover.model,
+            budget: input.prover?.budget ?? 'standard',
+          }),
+          skeleton.agentSpendUsd,
+          new Date().toISOString(),
+        );
+        for (const step of skeleton.steps) {
+          db.prepare(
+            `INSERT INTO proof_steps (proofStepId, auditRunId, idx, sourceText, status, artifactsJson)
+             VALUES (?, ?, ?, ?, ?, ?)`,
+          ).run(
+            randomUUID(),
+            auditRunId,
+            step.idx,
+            step.sourceText || step.claim,
+            step.status,
+            JSON.stringify({
+              claim: step.claim,
+              uses: step.uses,
+              cites: step.cites.map((i) => {
+                const c = skeleton.citations[i - 1];
+                return c ? { idx: c.idx, name: c.name, status: c.status } : { idx: i };
+              }),
+              leanSource: step.leanSource,
+              theoremName: step.theoremName,
+              backtranslation: step.backtranslation ?? null,
+              diagnostics: step.diagnostics,
+              proof: step.proof,
+              reusedFrom: step.reusedFrom ?? null,
+            }),
+          );
+        }
+      });
 
       const skeleton = await withHeartbeat(
         () => checkProofSkeleton(
           auxiliaryClient,
           formalizerClient,
-          proposerClient,
           runner,
           { leanSource: formalized.leanSource, theoremName: formalized.theoremName, normalizedGoalTerm: formalized.normalizedGoalTerm },
           context,
@@ -1211,11 +1361,27 @@ async function executePipeline(
             // environment. Step formalization was the one path getting no
             // import hints at all.
             mathlibImportHints: extractLeanImports(formalized.leanSource),
-            ...(agentConfig ? { agent: agentConfig } : {}),
+            onCheckpoint: saveArgument,
+            signal: controller.signal,
+            agent: agentConfig,
+            // Steps were stated against the frozen theorem; only reuse them when
+            // it is the same one.
+            ...(priorRun && reusedFrozen ? { prior: priorRun.prior } : {}),
           },
         ),
         heartbeatTick(emit, 'proofSteps', 'Proof steps'),
-      );
+      ).catch((err: unknown) => {
+        // Still ends as verificationBlocked, but what was proved was paid for:
+        // save it, so a run resumed from this one does not pay again.
+        if (err instanceof ProofStepsInterruptedError) {
+          const { steps, agentSpendUsd } = err.partial;
+          saveArgument(err.partial);
+          emit('proofSteps', 'warning',
+            `Steps cut short; saved ${steps.filter((s) => s.proof.status === 'proved').length} proved of ${steps.length} `
+            + `(agent spend ${formatUsd(agentSpendUsd)}). Resume from this run to continue.`);
+        }
+        throw err;
+      });
       if (skeleton.agentSpendUsd > 0) {
         emit('proofSteps', 'info', `Agent spend on the proof's steps: ${formatUsd(skeleton.agentSpendUsd)}`);
       }
@@ -1230,55 +1396,9 @@ async function executePipeline(
         );
       }
 
-      db.prepare(
-        `INSERT OR REPLACE INTO proof_arguments (auditRunId, citationsJson, compositionJson, agentSpendUsd, createdAt)
-         VALUES (?, ?, ?, ?, ?)`,
-      ).run(
-        auditRunId,
-        JSON.stringify(skeleton.citations.map(({ idx, name, statement, status, reason, leanSource, backtranslation, leanName, inheritedFrom }) =>
-          ({ idx, name, statement, status, reason, leanSource, backtranslation, leanName, inheritedFrom: inheritedFrom ?? null }))),
-        JSON.stringify({
-          status: skeleton.composition.status,
-          conditionalOn: skeleton.composition.conditionalOn,
-          // What a claim citing this one inherits, if it passes conditionally.
-          assumptions: skeleton.citations
-            .filter((c) => skeleton.composition.conditionalOn.includes(c.leanName))
-            .map((c) => ({ leanName: c.leanName, name: c.name, statement: c.statement, ...(c.inheritedFrom ? { from: c.inheritedFrom } : {}) })),
-          closedBy: skeleton.composition.closedBy,
-          report: skeleton.composition.report,
-          diagnostics: skeleton.composition.diagnostics,
-          proverModel: agentConfig ? proverModel : null,
-          budget: agentConfig ? (input.prover?.budget ?? 'standard') : null,
-        }),
-        skeleton.agentSpendUsd,
-        new Date().toISOString(),
-      );
+      saveArgument(skeleton);
 
       for (const step of skeleton.steps) {
-        db.prepare(
-          `INSERT INTO proof_steps (proofStepId, auditRunId, idx, sourceText, status, artifactsJson)
-           VALUES (?, ?, ?, ?, ?, ?)`,
-        ).run(
-          randomUUID(),
-          auditRunId,
-          step.idx,
-          step.sourceText || step.claim,
-          step.status,
-          JSON.stringify({
-            claim: step.claim,
-            uses: step.uses,
-            cites: step.cites.map((i) => {
-              const c = skeleton.citations[i - 1];
-              return c ? { idx: c.idx, name: c.name, status: c.status } : { idx: i };
-            }),
-            leanSource: step.leanSource,
-            theoremName: step.theoremName,
-            backtranslation: step.backtranslation ?? null,
-            diagnostics: step.diagnostics,
-            proof: step.proof,
-          }),
-        );
-
         const ok = step.status === 'checked' && step.proof.status === 'proved';
         const unprovedDetail = step.proof.report ? `${step.proof.report}` : step.proof.diagnostics.join('; ');
         emit(
@@ -1321,207 +1441,94 @@ async function executePipeline(
       }
 
       const composition = skeleton.composition;
-      if (composition.status === 'unproved') {
+      if (composition.status !== 'proved' || !composition.leanSource) {
         emit('proofSteps', 'warning',
-          `Every step holds, but they do not compose to the theorem: ${(composition.report ?? composition.diagnostics.join('; ')).slice(0, 600)}`,
+          `Every step holds, but ${composition.diagnostics.some((d) => d.includes('(budget)'))
+            ? 'composing them into the theorem ran out of budget, so whether they give it is not settled'
+            : 'they do not compose to the theorem'}: ${(composition.report ?? composition.diagnostics.join('; ')).slice(0, 600)}`,
           { composition });
         budgetLine();
         finish('proofIncomplete');
         return;
       }
 
-      if (composition.status === 'proved' && composition.leanSource) {
-        if (composition.conditionalOn.length > 0) {
-          // A pass of `cites → theorem`. Recheck it like any accepted proof,
-          // and hold it to the same faithfulness bar, but report it as what it is.
-          const conditionalName = `${formalized.theoremName}_givenCitations`;
-          const recheck = await runner.check(composeLeanFile(depDecls, composition.leanSource), { declarationName: conditionalName });
-          if (recheck.status !== 'ok' || !recheck.certificate || !composition.obligation
-            || !containsObligation(composition.obligation, composition.leanSource, conditionalName)) {
-            emit('finalGate', 'error', 'Final kernel recheck of the composed proof failed', { diagnostics: recheck.diagnostics });
-            budgetLine();
-            finish('verificationBlocked');
-            return;
-          }
-          const faithful = ACCEPTABLE_FAITHFULNESS.has(faithfulness.verdict);
-          db.prepare(
-            `INSERT INTO final_proof_artifacts
-               (finalProofId, auditRunId, leanSource, leanSourceHash, cacheKey,
-                trustPolicyViolationsJson, finalDiagnosticsJson, acceptedByLean, createdAt)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-          ).run(
-            randomUUID(), auditRunId, composition.leanSource, sha256(composition.leanSource), null,
-            JSON.stringify(faithful ? [] : [`Faithfulness check failed: ${faithfulness.verdict}`]),
-            JSON.stringify([`Conditional on: ${composition.conditionalOn.join(', ')}`]), 1, new Date().toISOString(),
-          );
-          const assumed = skeleton.citations.filter((c) => composition.conditionalOn.includes(c.leanName));
-          emit('finalGate', 'info',
-            `The argument holds given ${assumed.length} cited result${assumed.length === 1 ? '' : 's'}: ${assumed.map((c) => c.name).join('; ')}`,
-            { conditionalOn: assumed.map((c) => ({ idx: c.idx, name: c.name, statement: c.statement })) });
+      if (composition.conditionalOn.length > 0) {
+        // A pass of `cites → theorem`. Recheck it like any accepted proof,
+        // and hold it to the same faithfulness bar, but report it as what it is.
+        const conditionalName = `${formalized.theoremName}_givenCitations`;
+        const recheck = await runner.check(composeLeanFile(depDecls, composition.leanSource), { declarationName: conditionalName });
+        if (recheck.status !== 'ok' || !recheck.certificate || !composition.obligation
+          || !containsObligation(composition.obligation, composition.leanSource, conditionalName)) {
+          emit('finalGate', 'error', 'Final kernel recheck of the composed proof failed', { diagnostics: recheck.diagnostics });
           budgetLine();
-          finish(faithful ? 'verifiedGivenCitations' : 'proofDoesNotSupportClaim');
+          finish('verificationBlocked');
           return;
         }
-        // An unconditional proof of the frozen theorem, built from the
-        // author's steps. It goes through the same recheck and gate as any
-        // other accepted proof.
-        composedProof = composition.leanSource;
-        emit('proofSteps', 'info', `Every step holds and they compose to the theorem (${composition.closedBy})`);
-      } else {
-        // No agent: the pre-agent behaviour, with the steps (and any citation
-        // definitions they mention) in scope for the ordinary proposer.
-        const stepSources = [
-          ...(skeleton.citationPrelude ? [{ source: skeleton.citationPrelude, label: 'citations', claim: 'cited results' }] : []),
-          ...skeleton.provedSources.map((source, index) => ({
-            source, label: `proof-step-${index + 1}`, claim: skeleton.steps[index]?.claim ?? '',
-          })),
-        ];
-        const stepDependencies: ResolvedDependency[] = stepSources.map(({ source, label, claim }) => ({
-          fingerprint: sha256(source),
-          label,
-          kind: 'proof',
-          statementText: claim,
-          leanDeclaration: source,
-          verified: true,
-        }));
-        proposerContext = {
-          ...context,
-          resolvedDependencies: [...context.resolvedDependencies, ...stepDependencies],
-        };
-        depDecls = formatDependencyDeclarations(proposerContext.resolvedDependencies);
-        emit('proofSteps', 'info', 'Every step holds — attempting to compose them into the claim');
-      }
-    }
-
-    if (!targetNeedsProof) {
-      emit('finalGate', 'info', `Budget used: ${budget.inputTokens + budget.outputTokens} / ${budget.cap} tokens${formatSpend(budget)}`);
-      finish('formalized');
-      return;
-    }
-
-    // ── §3.10-3.11 Proposer end-to-end (cache-first) ─────────────────────
-    emit('proposerAttempt', 'info', 'Proposing a proof');
-    updateRunStatus(db, auditRunId, 'running', 'proposerAttempt');
-    checkBudget(budget);
-
-    // Check cache before invoking the model (§7). Only a positive hit skips the
-    // proposer — cached failures must NOT short-circuit the intra-run retry loop.
-    const cacheInstance = new LeanCheckCache(db);
-    const cacheKeyObj = buildCacheKey(proposerContext, formalized, config);
-    const cacheHit = cacheInstance.lookup(cacheKeyObj);
-
-    let proposerResult: ProposerResult;
-
-    const cachedSource = composedProof === null && cacheHit?.status === 'ok'
-      ? await validateCachedProof(cacheHit.provenByJson, formalized, depDecls, runner) : null;
-    if (composedProof !== null) {
-      // Proved from the author's steps above; the recheck below is the authority.
-      proposerResult = {
-        outcome: 'verified',
-        acceptedLeanSource: composedProof,
-        attempts: [],
-        totalUsage: { inputTokens: 0, outputTokens: 0 },
-      };
-    } else if (cachedSource) {
-      emit('proposerAttempt', 'info', 'Cached proof passed fresh kernel validation — skipping model', { cacheKey: cacheHit?.cacheKey });
-      proposerResult = {
-        outcome: 'verified',
-        acceptedLeanSource: cachedSource,
-        attempts: [],
-        totalUsage: { inputTokens: 0, outputTokens: 0 },
-      };
-    } else {
-      if (cacheHit) {
-        emit('proposerAttempt', 'info', `Cache entry found (status: ${cacheHit.status}) — proceeding with fresh attempt`);
-      }
-      proposerResult = await withHeartbeat(
-        () => runProposer(proposerClient, runner, formalized, proposerContext),
-        heartbeatTick(emit, 'proposerAttempt', 'Proposing a proof'),
-      );
-    }
-
-    // Persist proof attempts, and say why each one failed — a run that stops
-    // here otherwise shows nothing between "Proposing a proof" and "blocked".
-    for (const attempt of proposerResult.attempts) {
-      if (attempt.status !== 'ok' && attempt.diagnostics.length > 0) {
-        emit(
-          'proposerAttempt',
-          'warning',
-          `Proof attempt ${attempt.attemptIndex + 1} ${attempt.status}: ${attempt.diagnostics.join('; ').slice(0, 600)}`,
-          { attemptIndex: attempt.attemptIndex, status: attempt.status, failureClass: attempt.failureClass },
+        const faithful = ACCEPTABLE_FAITHFULNESS.has(faithfulness.verdict);
+        db.prepare(
+          `INSERT INTO final_proof_artifacts
+             (finalProofId, auditRunId, leanSource, leanSourceHash, cacheKey,
+              trustPolicyViolationsJson, finalDiagnosticsJson, acceptedByLean, createdAt)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        ).run(
+          randomUUID(), auditRunId, composition.leanSource, sha256(composition.leanSource), null,
+          JSON.stringify(faithful ? [] : [`Faithfulness check failed: ${faithfulness.verdict}`]),
+          JSON.stringify([`Conditional on: ${composition.conditionalOn.join(', ')}`]), 1, new Date().toISOString(),
         );
+        const assumed = skeleton.citations.filter((c) => composition.conditionalOn.includes(c.leanName));
+        emit('finalGate', 'info',
+          `The argument holds given ${assumed.length} cited result${assumed.length === 1 ? '' : 's'}: ${assumed.map((c) => c.name).join('; ')}`,
+          { conditionalOn: assumed.map((c) => ({ idx: c.idx, name: c.name, statement: c.statement })) });
+        budgetLine();
+        finish(faithful ? 'verifiedGivenCitations' : 'proofDoesNotSupportClaim');
+        return;
       }
-      db.prepare(
-        `INSERT INTO statement_attempts (statementAttemptId, auditRunId, attemptIndex, status, artifactsJson)
-         VALUES (?, ?, ?, ?, ?)`,
-      ).run(
-        randomUUID(),
-        auditRunId,
-        100 + attempt.attemptIndex, // Offset from formalization attempts.
-        attempt.status,
-        JSON.stringify({
-          leanSource: attempt.leanSource,
-          diagnostics: attempt.diagnostics,
-          failureClass: attempt.failureClass,
-        }),
-      );
-    }
 
-    // ── §3.13 Final gate ──────────────────────────────────────────────────
-    emit('finalGate', 'info', 'Running final gate checks');
-    updateRunStatus(db, auditRunId, 'running', 'finalGate');
+      // An unconditional proof of the frozen theorem, built from the author's steps.
+      emit('proofSteps', 'info', `Every step holds and they compose to the theorem (${composition.closedBy})`);
 
-    // Cache entries are hints, never authorities: always recheck the exact goal.
-    if (proposerResult.acceptedLeanSource) {
-      const recheck = await runner.check(composeLeanFile(depDecls, proposerResult.acceptedLeanSource), { declarationName: formalized.theoremName });
+      // ── §3.13 Final gate ────────────────────────────────────────────────
+      emit('finalGate', 'info', 'Running final gate checks');
+      updateRunStatus(db, auditRunId, 'running', 'finalGate');
+      const accepted = composition.leanSource;
+      const recheck = await runner.check(composeLeanFile(depDecls, accepted), { declarationName: formalized.theoremName });
       if (recheck.status !== 'ok' || recheck.certificate?.normalizedGoalTerm !== formalized.normalizedGoalTerm) {
         emit('finalGate', 'error', 'Final kernel recheck failed', { diagnostics: recheck.diagnostics });
-        proposerResult = { ...proposerResult, outcome: 'verificationBlocked', acceptedLeanSource: null };
+        budgetLine();
+        finish('verificationBlocked');
+        return;
       }
-    }
-    const gate = runFinalGate(formalized, faithfulness, proposerResult);
-
-    // Persist final proof artifact.
-    if (proposerResult.acceptedLeanSource) {
-      const cacheKey = deriveCacheKey(cacheKeyObj);
+      const gate = runFinalGate(formalized, faithfulness, accepted);
       db.prepare(
         `INSERT INTO final_proof_artifacts
            (finalProofId, auditRunId, leanSource, leanSourceHash, cacheKey,
             trustPolicyViolationsJson, finalDiagnosticsJson, acceptedByLean, createdAt)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       ).run(
-        randomUUID(),
-        auditRunId,
-        proposerResult.acceptedLeanSource,
-        sha256(proposerResult.acceptedLeanSource),
-        cacheKey,
-        JSON.stringify(gate.violations),
-        JSON.stringify([]),
-        gate.passed ? 1 : 0,
-        new Date().toISOString(),
+        randomUUID(), auditRunId, accepted, sha256(accepted), null,
+        JSON.stringify(gate.violations), JSON.stringify([]), gate.passed ? 1 : 0, new Date().toISOString(),
       );
-
-      // Store in Lean check cache.
-      cacheInstance.store(cacheKeyObj, {
-        status: gate.passed ? 'ok' : 'failed',
-        provenByJson: gate.passed ? JSON.stringify(proposerResult.acceptedLeanSource) : null,
-        diagnosticsJson: JSON.stringify(gate.violations),
-        elapsedMs: 0,
-      });
-    }
-
-    if (gate.violations.length > 0) {
-      emit('finalGate', 'warning', `Gate violations: ${gate.violations.join('; ')}`);
+      if (gate.violations.length > 0) {
+        emit('finalGate', 'warning', `Gate violations: ${gate.violations.join('; ')}`);
+      }
+      budgetLine();
+      finish(gate.outcome);
+      return;
     }
 
     emit('finalGate', 'info', `Budget used: ${budget.inputTokens + budget.outputTokens} / ${budget.cap} tokens${formatSpend(budget)}`);
-
-    finish(gate.outcome);
+    finish('formalized');
   } catch (err) {
+    if (controller.signal.aborted) {
+      markStopped(db, auditRunId, startedAt);
+      return;
+    }
     const message = err instanceof Error ? err.message : String(err);
     const outcome: VerificationOutcome = 'verificationBlocked';
     emit('complete', 'error', `Pipeline error: ${message}`, { error: message });
     finish(outcome);
+  } finally {
+    activeRuns.delete(auditRunId);
   }
 }
 
@@ -1647,6 +1654,8 @@ function rehydratePipelineRun(
   }
 
   const runtimeSettings = readPipelineRuntimeSettings(db, run.projectId);
+  const prover = parseStoredProverOptions(run.proverOptionsJson)
+    ?? (run.mode === 'full' ? ProverOptions.parse({ runCapUsd: DEFAULT_RUN_CAP_USD }) : null);
 
   return {
     startedAt: run.startedAt,
@@ -1659,8 +1668,9 @@ function rehydratePipelineRun(
       parsedDocumentFingerprint: snapshot.documentFingerprint,
       parserVersion: snapshot.parserVersion,
       leanProjectDir,
-      mode: run.mode,
-      ...(parseStoredProverOptions(run.proverOptionsJson) ? { prover: parseStoredProverOptions(run.proverOptionsJson)! } : {}),
+      // Paused before the agent was the only verifier: it continues as one that never chose a limit.
+      mode: run.mode === 'full' ? 'proofSkeleton' : run.mode,
+      ...(prover ? { prover } : {}),
     },
     config: {
       leanVersion: run.leanVersion,
@@ -1838,39 +1848,4 @@ function readStoredAssumptions(compositionJson: string | null, label: string): I
   } catch {
     return null;
   }
-}
-
-function buildCacheKey(
-  context: ReturnType<typeof selectReachableContext>,
-  formalized: { theoremName: string; leanSource: string; normalizedGoalTerm: string },
-  config: PipelineConfig,
-): CacheKey {
-  const envFingerprint = buildEnvironmentFingerprint(
-    context,
-    config.leanVersion,
-    config.mathlibRevision,
-  );
-  return {
-    normalizedGoalTerm: formalized.normalizedGoalTerm,
-    environmentFingerprint: JSON.stringify({
-      policy: 'astra-kernel-v1',
-      context: envFingerprint,
-      preamble: leanPreamble(formalized.leanSource),
-    }),
-    leanVersion: config.leanVersion,
-    mathlibRevision: config.mathlibRevision,
-  };
-}
-
-/**
- * Everything before the declaration — the imports and `open` commands the goal
- * is elaborated under, which are part of what the cached result is true of.
- *
- * A bare `indexOf` returning -1 here used to make `slice(0, -1)` the whole
- * source minus its last character, so a source without the needle produced a
- * plausible-looking key over the wrong text instead of failing.
- */
-function leanPreamble(leanSource: string): string {
-  const declaration = /^[ \t]*(?:theorem|lemma|def|abbrev|structure|class)\b/m.exec(leanSource);
-  return declaration ? leanSource.slice(0, declaration.index) : leanSource;
 }

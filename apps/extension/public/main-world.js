@@ -92,7 +92,7 @@ window.addEventListener('message', (event) => {
 
     const offset = Math.max(0, Math.min(event.data.offset, view.state.doc.length));
     view.dispatch({
-      selection: { anchor: offset },
+      selection: { anchor: offset, head: Math.max(offset, Math.min(event.data.endOffset ?? offset, view.state.doc.length)) },
       scrollIntoView: true,
     });
     view.focus();

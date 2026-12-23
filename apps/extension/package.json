@@ -7,6 +7,7 @@
     "dev": "vite",
     "build": "vite build",
     "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "tsx --test tests/*.test.ts",
     "pack:store": "pnpm build && node scripts/pack.mjs"
   },
   "dependencies": {
@@ -24,6 +25,7 @@
     "@types/react": "^19.0.0",
     "@types/react-dom": "^19.0.0",
     "@vitejs/plugin-react": "^4.3.3",
+    "tsx": "^4.22.0",
     "typescript": "^5.6.3",
     "vite": "^6.0.0"
   }

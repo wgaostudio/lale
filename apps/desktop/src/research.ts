@@ -5,6 +5,7 @@ import { randomUUID } from 'node:crypto';
 import { parseLatexDocument, PARSER_VERSION } from '@lale/document-parser';
 import {
   AcceptedRunResponse,
+  DesktopProject,
   ProjectLookupResponse,
   ProverBudgetPreset,
   ProverModel,
@@ -19,6 +20,15 @@ import { CHECK_ORDER, prepareTestCopy } from './research/smoktunowicz.js';
 //   pnpm research -- --source <reading copy .tex> [--budget hard] [--model id]
 //                    [--max-usd 150] [--only lem:3,thm:main] [--timeout-minutes 240]
 //   pnpm research -- --source <reading copy .tex> --prepare-only
+//   pnpm research -- --source <revised copy .tex> --project <id> --resume-from <runId> --only lem:1 [--step-usd 4]
+//
+// --resume-from reuses an earlier run of the same claim: its frozen statement
+// if the statement is unchanged, and each step whose passage of the proof is
+// unchanged, with its proof if it was proved, after Lean rechecks them. Only
+// new, revised and unproved steps go to the prover. It needs --project, the
+// project that run was in (each report records it), because its steps were
+// stated against that project's definitions.
+// --step-usd sets the per-step ceiling between the presets' $2 and $25.
 //
 // --prepare-only writes the test copy and stops: no service, token or spend.
 // Paste that file into an Overleaf project to run the same claims from the
@@ -27,8 +37,9 @@ import { CHECK_ORDER, prepareTestCopy } from './research/smoktunowicz.js';
 // Live only: needs a running desktop service, LALE_DESKTOP_TOKEN, Lean, and
 // credit on the OpenRouter key. Definitions are formalized; results go
 // through Check proof steps, in dependency order, in one project, so each
-// sees the ones before it. The spend cap is checked between claims — a claim
-// already running is bounded by its own per-step ceilings, not by the cap.
+// sees the ones before it. --max-usd caps agent spend for the whole run: each
+// claim gets what is left of it, and inside a claim a step is started only
+// while the cap has room, so the run ends with its results saved.
 // ---------------------------------------------------------------------------
 
 const root = fileURLToPath(new URL('../../../', import.meta.url));
@@ -46,6 +57,12 @@ const maxUsd = Number(option('max-usd') ?? '150');
 const timeoutMinutes = Number(option('timeout-minutes') ?? '240');
 const only = option('only')?.split(',').filter(Boolean);
 if (!(maxUsd > 0) || !(timeoutMinutes > 0)) throw new Error('--max-usd and --timeout-minutes must be positive.');
+const resumeFrom = option('resume-from');
+const existingProjectId = option('project');
+const stepUsd = option('step-usd') === undefined ? undefined : Number(option('step-usd'));
+if (stepUsd !== undefined && !(stepUsd > 0 && stepUsd <= 25)) throw new Error('--step-usd must be more than 0 and at most 25.');
+if (resumeFrom && !existingProjectId) throw new Error('--resume-from needs --project: the project the earlier run was in.');
+if (resumeFrom && (only?.length ?? 0) !== 1) throw new Error('--resume-from names one run of one claim: pass --only with that claim.');
 
 const testCopy = prepareTestCopy(await readFile(sourcePath, 'utf8'));
 const localDir = join(root, 'evals', 'research', 'smoktunowicz', 'local');
@@ -68,10 +85,14 @@ async function api(path: string, body?: unknown): Promise<unknown> {
   return response.json();
 }
 
-const project = ProjectLookupResponse.parse(await api('/v1/projects', {
-  protocolVersion: 1, sourceKind: 'overleaf', overleafProjectId: `research-smoktunowicz-${randomUUID()}`,
-  overleafUrl: null, documentFingerprint: doc.fingerprint, name: 'Research: Smoktunowicz 2006',
-})).project!;
+const project = existingProjectId
+  ? DesktopProject.parse(await api(`/v1/projects/${existingProjectId}`))
+  : ProjectLookupResponse.parse(await api('/v1/projects', {
+      protocolVersion: 1, sourceKind: 'overleaf', overleafProjectId: `research-smoktunowicz-${randomUUID()}`,
+      overleafUrl: null, documentFingerprint: doc.fingerprint, name: 'Research: Smoktunowicz 2006',
+    })).project!;
+if (!project) throw new Error(`Project ${existingProjectId} not found.`);
+console.log(`Project: ${project.id}`);
 
 interface ClaimReport {
   label: string;
@@ -104,7 +125,12 @@ for (const label of CHECK_ORDER) {
       snapshot: { source: 'overleaf', projectId: project.overleafProjectId, documentText: testCopy,
         selectedText: null, url: null, capturedAt: new Date().toISOString() },
       parsedDocumentFingerprint: doc.fingerprint, parserVersion: PARSER_VERSION, mode,
-      ...(mode === 'proofSkeleton' ? { prover: { budget, ...(model ? { model } : {}) } } : {}),
+      ...(mode === 'proofSkeleton' ? { prover: {
+        budget, ...(model ? { model } : {}),
+        ...(stepUsd !== undefined ? { stepCeilingUsd: stepUsd } : {}),
+        runCapUsd: maxUsd - spent,
+        ...(resumeFrom ? { resumeFromRunId: resumeFrom } : {}),
+      } } : {}),
     }));
     let result: RunResult | null = null;
     while (Date.now() - start < timeoutMinutes * 60_000) {
@@ -133,7 +159,8 @@ for (const label of CHECK_ORDER) {
 function summary(): string {
   const lines = [
     '# Smoktunowicz 2006, checked by lale', '',
-    `Budget preset: ${budget}${model ? `, model ${model}` : ''}. Agent spend: $${spent.toFixed(2)} (cap $${maxUsd}).`,
+    `Budget preset: ${budget}${stepUsd !== undefined ? ` with $${stepUsd} a step` : ''}${model ? `, model ${model}` : ''}. Agent spend: $${spent.toFixed(2)} (cap $${maxUsd}).`,
+    `Project: ${project.id}${resumeFrom ? `. Resumed from run ${resumeFrom}` : ''}.`,
     'Model-call spend outside the agent (formalization, faithfulness checks) is in each run log.', '',
     '| Claim | Mode | Outcome | Minutes | Agent $ |', '|---|---|---|---|---|',
     ...reports.map((r) => `| ${r.label} | ${r.mode} | ${r.outcome} | ${r.minutes} | ${r.agentSpendUsd.toFixed(2)} |`),
@@ -143,7 +170,7 @@ function summary(): string {
     lines.push('', `## ${r.label}`, '');
     for (const s of a.steps) {
       const state = s.status !== 'checked' ? `not stated (${s.status})` : s.proofStatus;
-      lines.push(`${s.idx}. **${state}**${s.closedBy ? ` by ${s.closedBy}` : ''} — ${s.claim.replace(/\s+/g, ' ')}`);
+      lines.push(`${s.idx}. **${state}**${s.closedBy ? ` by ${s.closedBy}` : ''}${s.reusedFrom ? ` (carried over from run ${s.reusedFrom}, rechecked)` : ''} — ${s.claim.replace(/\s+/g, ' ')}`);
       if (s.report) lines.push(`   - Prover: ${s.report.replace(/\s+/g, ' ')}`);
     }
     for (const c of a.citations) lines.push(`- Cited: ${c.name} — **${c.status}**${c.inheritedFrom ? ` (via ${c.inheritedFrom})` : ''}: ${c.reason}`);
@@ -155,6 +182,8 @@ function summary(): string {
 const stamp = new Date().toISOString().replace(/[:.]/g, '-');
 const reportPath = join(root, 'reports', `research-smoktunowicz-${stamp}`);
 await mkdir(dirname(reportPath), { recursive: true });
-await writeFile(`${reportPath}.json`, JSON.stringify({ budget, model: model ?? null, maxUsd, spent, reports }, null, 2));
+await writeFile(`${reportPath}.json`, JSON.stringify({
+  budget, model: model ?? null, stepUsd: stepUsd ?? null, maxUsd, spent, projectId: project.id, resumeFrom: resumeFrom ?? null, reports,
+}, null, 2));
 await writeFile(`${reportPath}.md`, summary());
 console.log(`Report: ${reportPath}.md`);

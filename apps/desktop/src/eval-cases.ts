@@ -27,7 +27,7 @@ export const EvalCase = z.object({
   about: z.string().optional(),
   claimId: z.string().min(1),
   latex: z.string().min(1),
-  mode: VerificationMode.default('full'),
+  mode: VerificationMode.default('proofSkeleton'),
   prover: ProverOptions.optional(),
   expected: z.array(VerificationOutcome).min(1),
   /** A pass of this claim is a false acceptance: the theorem is false. */

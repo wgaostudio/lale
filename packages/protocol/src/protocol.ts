@@ -116,10 +116,8 @@ export const HealthResponse = z.object({
     version: z.string().nullable(),
     projectReady: z.boolean(),
   }),
-  cache: z.object({
-    available: z.boolean(),
-    entries: z.number().int().nonnegative().nullable(),
-  }),
+  /** Unused. Extensions from before the proof cache was removed refuse a reply without it. */
+  cache: z.object({ available: z.boolean(), entries: z.number().nullable() }).optional(),
 });
 export type HealthResponse = z.infer<typeof HealthResponse>;
 
@@ -142,9 +140,6 @@ export type OverleafDocumentSnapshot = z.infer<typeof OverleafDocumentSnapshot>;
 // ---------------------------------------------------------------------------
 
 /**
- * - `full`: statement formalization, then PROOF GENERATION — the model writes a
- *   whole Lean proof and the kernel adjudicates it. A pass means the theorem is
- *   true; the author's own argument is not audited.
  * - `formalizeOnly`: stop after formalization and the faithfulness checks —
  *   cheap, and enough to surface an ambiguous statement.
  * - `proofSkeleton`: PROOF FORMALIZATION — split the author's proof into the
@@ -152,7 +147,7 @@ export type OverleafDocumentSnapshot = z.infer<typeof OverleafDocumentSnapshot>;
  *   prove them. This audits the argument rather than the conclusion, so a gap
  *   localises to a step.
  */
-export const VerificationMode = z.enum(['full', 'formalizeOnly', 'proofSkeleton']);
+export const VerificationMode = z.enum(['formalizeOnly', 'proofSkeleton']);
 export type VerificationMode = z.infer<typeof VerificationMode>;
 
 /**
@@ -174,10 +169,37 @@ export const ProverOptions = z.object({
   /** Omitted: the configured proposer model. */
   model: ProverModel.optional(),
   budget: ProverBudgetPreset.default('standard'),
+  /** Overrides the preset's dollar ceiling for each step; the presets jump from $2 to $25. */
+  stepCeilingUsd: z.number().positive().max(25).optional(),
+  /** Agent spend allowed for the whole run; steps that would go past it are not started. */
+  runCapUsd: z.number().positive().optional(),
+  /**
+   * An earlier Check proof steps run of this claim, in this project, to resume
+   * from. Its frozen statement is reused when the claim's statement is
+   * unchanged; a step whose passage of the proof is unchanged keeps its Lean
+   * statement, and its proof if it was proved, after Lean rechecks both. Only
+   * steps that are new, revised or unproved go to the prover.
+   */
+  resumeFromRunId: z.string().min(1).optional(),
 });
 export type ProverOptions = z.infer<typeof ProverOptions>;
 
-export const VerificationRequest = z.object({
+/** Prover spend for a whole check, where the person has not chosen a limit. */
+export const DEFAULT_RUN_CAP_USD = 10;
+
+/**
+ * Clients from before the agent was the only verifier ask for `full`, or name
+ * no mode. They get a check of the author's proof. They did not know the agent
+ * spends on top of the run's token budget, so they also get the default cap.
+ */
+function verifyWithAgent(request: unknown): unknown {
+  if (typeof request !== 'object' || request === null) return request;
+  const { mode, prover } = request as { mode?: unknown; prover?: unknown };
+  if (mode !== undefined && mode !== 'full') return request;
+  return { ...request, mode: 'proofSkeleton', prover: { runCapUsd: DEFAULT_RUN_CAP_USD, ...(typeof prover === 'object' ? prover : {}) } };
+}
+
+export const VerificationRequest = z.preprocess(verifyWithAgent, z.object({
   protocolVersion: ProtocolVersion,
   requestId: z.string(),
   projectId: z.string().nullable(),
@@ -185,9 +207,9 @@ export const VerificationRequest = z.object({
   snapshot: OverleafDocumentSnapshot,
   parsedDocumentFingerprint: z.string(),
   parserVersion: z.string(),
-  mode: VerificationMode.default('full'),
+  mode: VerificationMode,
   prover: ProverOptions.optional(),
-});
+}));
 export type VerificationRequest = z.infer<typeof VerificationRequest>;
 
 // Immediate 202 response — desktop accepted the run; client polls/streams for results.
@@ -235,6 +257,8 @@ export const ArgumentStep = z.object({
   refutation: z.string().nullable().default(null),
   spentUsd: z.number().nullable(),
   turns: z.number().int().nullable(),
+  /** The run this step's statement (and proof, if proved) was carried over from, after a recheck. */
+  reusedFrom: z.string().nullable().default(null),
 });
 export type ArgumentStep = z.infer<typeof ArgumentStep>;
 
@@ -257,6 +281,33 @@ export const ProofArgument = z.object({
 });
 export type ProofArgument = z.infer<typeof ProofArgument>;
 
+/**
+ * Where the meaning lale gave a word or symbol of a claim came from.
+ *
+ * - `paper`: the author's text or a definition the claim cites. lale found the
+ *   quoted words, or the Lean definition; that they define the term is the
+ *   model's reading.
+ * - `mathlib`: Mathlib's own definition, which the Lean statement uses.
+ * - `assumed`: the model said nothing in the text gives it, and chose one or left it open.
+ * - `unconfirmed`: the model named a source that lale could not find.
+ */
+export const TermMeaning = z.object({
+  term: z.string(),
+  /** What it became in Lean. */
+  lean: z.string(),
+  origin: z.enum(['paper', 'mathlib', 'assumed', 'unconfirmed']),
+  quote: z.string().nullable(),
+  /** Label of the cited definition or claim that gives it. */
+  definedIn: z.string().nullable(),
+  /** The Lean declaration that gives it. */
+  leanName: z.string().nullable(),
+  /** For a term with no source: the Lean gives it no meaning either, and speaks of any property by that name. */
+  leftOpen: z.boolean().default(false),
+  /** For a term with no source: where in the paper it may be defined after all. */
+  note: z.string().nullable(),
+});
+export type TermMeaning = z.infer<typeof TermMeaning>;
+
 // Final run result (GET /v1/runs/:runId)
 export const RunResult = z.object({
   protocolVersion: ProtocolVersion,
@@ -270,6 +321,8 @@ export const RunResult = z.object({
   durationMs: z.number().nullable(),
   /** Present for Check proof steps runs that reached the steps. */
   argument: ProofArgument.nullable().default(null),
+  /** Empty for runs that stated nothing in Lean, or are from before lale recorded this. */
+  terms: z.array(TermMeaning).default([]),
 });
 export type RunResult = z.infer<typeof RunResult>;
 
@@ -322,6 +375,8 @@ export const DesktopClaimStatus = z.object({
   kind: z.string(),
   status: ExtensionClaimStatus,
   runId: z.string().nullable(),
+  /** The latest Check proof steps run that saved its steps: what the panel shows, and can continue from. */
+  argumentRunId: z.string().nullable().default(null),
   phase: RunPhase.nullable(),
   outcome: VerificationOutcome.nullable(),
   message: z.string().nullable(),

@@ -2,7 +2,6 @@ import { containsObligation, scanTrustViolations, sameObligation } from '@lale/l
 import type { VerificationOutcome, FaithfulnessVerdict } from '@lale/protocol';
 import type { FormalizeResult } from './formalize.js';
 import type { FaithfulnessCheckResult } from './faithfulness.js';
-import type { ProposerResult } from './proposer.js';
 
 // ---------------------------------------------------------------------------
 // Acceptable faithfulness verdicts to pass the gate (§3.13)
@@ -27,16 +26,9 @@ export interface GateResult {
 export function runFinalGate(
   frozenHeader: FormalizeResult,
   faithfulness: FaithfulnessCheckResult,
-  proposerResult: ProposerResult,
+  leanSource: string,
 ): GateResult {
   const violations: string[] = [];
-
-  // A proposed proof must have been accepted by Lean.
-  if (proposerResult.outcome !== 'verified' || !proposerResult.acceptedLeanSource) {
-    return { passed: false, outcome: proposerResult.outcome, violations };
-  }
-
-  const leanSource = proposerResult.acceptedLeanSource;
 
   // Trust policy scan on final proof.
   const trustViolations = scanTrustViolations(leanSource);

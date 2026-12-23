@@ -1,6 +1,7 @@
-import { Button, IconButton, Row, Section, Status } from '@lale/ui';
+import { IconButton, Row, Section, Status } from '@lale/ui';
 import type { DocumentIssue } from '@lale/document-parser';
 import type { ExtensionState } from '../../shared/messages';
+import { Callout } from '../components/Callout';
 import { DependencyGraph } from '../components/DependencyGraph';
 import { LatexInline } from '../components/Latex';
 import { TopBar } from '../components/TopBar';
@@ -11,33 +12,9 @@ import {
   isVerifiableClaim,
   projectSubtitle,
   shortLabel,
+  shownStatus,
   statusTone,
 } from '../lib/status';
-
-/** Inline banner for a condition the user has to act on. Square, hairline. */
-function Callout({
-  tone,
-  title,
-  body,
-  action,
-}: {
-  tone: 'warn' | 'bad';
-  title: string;
-  body: string;
-  action?: { label: string; onClick: () => void };
-}) {
-  return (
-    <div className="callout" data-tone={tone}>
-      <div className="callout-body">
-        <span className="callout-title">{title}</span>
-        <p className="lale-muted">{body}</p>
-      </div>
-      {action && (
-        <Button onClick={action.onClick}>{action.label}</Button>
-      )}
-    </div>
-  );
-}
 
 function StatusStrip({ state }: { state: ExtensionState }) {
   const claims = state.parsedDocument?.claims ?? [];
@@ -48,9 +25,6 @@ function StatusStrip({ state }: { state: ExtensionState }) {
     <div className="status-strip">
       <Status tone={state.desktopStatus === 'connected' ? 'ok' : 'bad'}>
         desktop {state.desktopStatus}
-      </Status>
-      <Status tone={state.projectStatus === 'linked' ? 'ok' : 'warn'}>
-        project {state.projectStatus}
       </Status>
       <Status tone={state.parsedDocument ? 'ok' : 'warn'}>
         {verifiableCount} claims
@@ -82,14 +56,12 @@ export function MainView({
   onSelect,
   onRefresh,
   onOpenSettings,
-  onCreateProject,
 }: {
   state: ExtensionState;
   selectedClaimId: string | null;
   onSelect: (claimId: string) => void;
   onRefresh: () => void;
   onOpenSettings: () => void;
-  onCreateProject: () => void;
 }) {
   const claims = state.parsedDocument?.claims ?? [];
 
@@ -145,12 +117,12 @@ export function MainView({
         />
       )}
 
-      {state.projectStatus === 'notLinked' && state.parsedDocument && (
+      {state.proposerConfig && !state.hasOpenRouterKey && (
         <Callout
           tone="warn"
-          title="New Overleaf project"
-          body="Create a local lale project before verification history can be tracked."
-          action={{ label: 'Create', onClick: onCreateProject }}
+          title="Add your OpenRouter key"
+          body="Checks use AI models through your own OpenRouter account."
+          action={{ label: 'Open Settings', onClick: onOpenSettings }}
         />
       )}
 
@@ -163,7 +135,7 @@ export function MainView({
           <div className="claim-list">
             {claims.map((claim) => {
               const runtime = findRuntime(state, claim.id);
-              const status = runtime?.status ?? 'pending';
+              const status = shownStatus(runtime);
               const verifiable = isVerifiableClaim(claim);
               const proofMeta = verifiable
                 ? claim.proof

@@ -83,6 +83,11 @@
   border-left: 2px solid var(--lale-idle-mark);
 }
 
+.callout[data-tone='ok'] {
+  background: var(--lale-ok-wash);
+  border-left-color: var(--lale-ok-mark);
+}
+
 .callout[data-tone='warn'] {
   background: var(--lale-warn-wash);
   border-left-color: var(--lale-warn-mark);
@@ -147,8 +152,17 @@
   padding: var(--lale-space-5) 0 var(--lale-space-2);
 }
 
+.actions-hint {
+  margin-top: var(--lale-space-3);
+}
+
+.detail-stage + .callout {
+  margin-top: var(--lale-space-4);
+}
+
 .actions {
   display: flex;
+  flex-wrap: wrap;
   justify-content: flex-end;
   gap: var(--lale-space-3);
   margin-top: var(--lale-space-4);
@@ -416,10 +430,6 @@ button.plan-row:hover {
   color: var(--lale-ink-soft);
 }
 
-.snippet code {
-  font-size: var(--lale-text-xs);
-}
-
 .error-text {
   color: var(--lale-bad-ink);
   font-size: var(--lale-text-sm);
@@ -448,3 +458,23 @@ button.plan-row:hover {
 .argument-citations { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: var(--lale-space-4); }
 .setting-row { display: flex; flex-direction: column; gap: var(--lale-space-1); margin-bottom: var(--lale-space-4); }
 .argument-citation-name { font-weight: var(--lale-weight-medium); }
+.argument-step-head .argument-jump { margin-left: auto; }
+.argument-jump { padding: 0; border: 0; background: none; color: var(--lale-ink-muted); font: inherit; font-size: var(--lale-text-sm); text-decoration: underline; text-underline-offset: 3px; cursor: pointer; }
+.argument-jump:hover { color: var(--lale-ink); }
+
+/* A section folded away once something more useful is above it. */
+.fold > summary { cursor: pointer; color: var(--lale-ink-muted); font-size: var(--lale-text-sm); }
+.fold[open] > summary { margin-bottom: var(--lale-space-4); }
+
+/* Terms: where lale got the meaning of each word of a claim. */
+.terms, .terms-unsourced, .terms-sourced { display: flex; flex-direction: column; gap: var(--lale-space-4); }
+.terms-unsourced, .terms-sourced { list-style: none; margin: 0; padding: 0; }
+.terms p { margin: 0; }
+.terms .callout { margin: 0; }
+.terms .callout-body { min-width: 0; }
+.terms .callout .lean-source { margin: var(--lale-space-2) 0; }
+/* These are read in full, unlike the one-line rows LatexInline is made for. */
+.terms .latex-inline { white-space: normal; overflow: visible; }
+.terms-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--lale-space-2) var(--lale-space-3); }
+.terms-head .argument-jump { margin-left: auto; }
+.terms-lean { display: block; font-size: var(--lale-text-sm); overflow-wrap: anywhere; }

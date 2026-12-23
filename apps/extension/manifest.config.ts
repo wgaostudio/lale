@@ -15,7 +15,7 @@ export default defineManifest({
   manifest_version: 3,
   name: 'lale',
   version,
-  description: 'Local-first Lean verification for Overleaf.',
+  description: 'Find gaps in the proofs of your Overleaf paper before you submit. Checks each step in Lean 4, with a free companion app for Mac.',
   icons,
   permissions: ['sidePanel', 'storage', 'tabs', 'alarms'],
   host_permissions: ['https://*.overleaf.com/*', 'http://127.0.0.1:8765/*'],

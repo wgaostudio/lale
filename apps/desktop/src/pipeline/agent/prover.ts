@@ -1,3 +1,4 @@
+import { declarationsForPrompt } from '@lale/lean-runner';
 import {
   BudgetExceededError,
   estimateChatBytes,
@@ -13,10 +14,8 @@ import { AGENT_TOOLS, HELPER_FILE_TOOLS, executeTool, finalGate, toolsFor, works
 // ---------------------------------------------------------------------------
 // Agentic prover
 //
-// The one-shot proposer writes one tactic block and lets Lean grade it, four
-// times at most. That is enough for arithmetic and finite case analysis and
-// nowhere near enough for a research claim, where a proof is a few hundred to a
-// few thousand lines of new definitions and lemmas, found by trying things and
+// lale's only prover. A proof of a research claim is a few hundred to a few
+// thousand lines of new definitions and lemmas, found by trying things and
 // reading what Lean says. This is that loop: the model works in a workspace
 // through typed tools, for as many turns as its budget allows, and the run ends
 // when the clean-room gate accepts a proof or the budget says stop.
@@ -36,15 +35,22 @@ export interface AgentBudget {
 
 /** Defaults per claim. Hard claims are expected to raise both. */
 export const DEFAULT_AGENT_BUDGET: AgentBudget = { ceilingUsd: 5, floorUsd: 1 };
-export const HARD_CLAIM_AGENT_BUDGET: AgentBudget = { ceilingUsd: 50, floorUsd: 15 };
 
 export const DEFAULT_MAX_TURNS = 400;
 export const DEFAULT_DEADLINE_MS = 3 * 60 * 60 * 1000;
 export const DEFAULT_CHECK_TIMEOUT_MS = 5 * 60 * 1000;
 const DEFAULT_MAX_OUTPUT_PER_TURN = 32_768;
 
-/** Tool results older than this many are cut to a stub before each request. */
+/** Tool results older than this many may be cut to a stub. */
 const KEEP_RECENT_TOOL_RESULTS = 10;
+/**
+ * They are cut in batches, once this much can go. The provider caches the
+ * history up to the first message that changed, and bills the rest at up to 20
+ * times the cached rate. Cutting one more result before every request, as this
+ * used to, changed an old message every time: nine tenths of what a step cost
+ * was reading its own history again.
+ */
+export const COMPACT_BATCH_BYTES = 80_000;
 /** Past this the history is compacted harder. ~150k tokens at 4 bytes a token. */
 const SOFT_CONTEXT_BYTES = 600_000;
 const ELIDED_PREFIX_CHARS = 240;
@@ -53,6 +59,14 @@ const MAX_IDLE_TURNS = 3;
 export const MIN_TURN_OUTPUT_TOKENS = 4096;
 /** Transient failures (dropped connections, 5xx, 429) are retried with backoff up to 30 s. */
 const MAX_MODEL_RETRIES = 5;
+/**
+ * A refusal for lack of credit is often not an empty account: the provider
+ * holds each request's worst case until it settles, and the last request's
+ * hold can still be up when the next one goes out. A live run was stopped this
+ * way with $4.40 left. So wait, and then also ask for a smaller hold.
+ */
+const CREDIT_RETRY_DELAYS_MS = [15_000, 30_000, 60_000];
+const MIN_CREDIT_RETRY_OUTPUT_TOKENS = 8192;
 
 /** A step or theorem the agent may cite by name. */
 export interface NamedFact {
@@ -93,6 +107,14 @@ export type AgentPurpose =
 
 export const DEFAULT_COMPOSITION_MAX_LINES = 30;
 
+/** What an attempt left behind: enough for another to go on from. */
+export interface UnfinishedProof {
+  files: Array<{ path: string; content: string }>;
+  proof: string;
+  /** The agent's own account of what is missing, if it gave up. */
+  note?: string | null;
+}
+
 export interface AgentProverInput {
   /** Default `{ kind: 'theorem' }`. */
   purpose?: AgentPurpose;
@@ -115,6 +137,10 @@ export interface AgentProverInput {
   mathlibRoot?: string | null;
   signal?: AbortSignal;
   onEvent?: (event: AgentEvent) => void;
+  /** An earlier attempt at this same statement, to continue instead of starting over. */
+  resume?: UnfinishedProof;
+  /** Called after each turn that changed the workspace, so an interrupted attempt can be saved. */
+  onWorkspace?: (work: UnfinishedProof) => void;
   /** Injectable clock for tests. */
   now?: () => number;
   /** Injectable backoff for tests. */
@@ -223,13 +249,13 @@ function purposeSections(purpose: AgentPurpose): string[] {
       return [
         `## You are checking step ${purpose.index} of ${purpose.total}\n${purpose.claim}${purpose.sourceText.trim() ? `\n\nThe author's words for this step:\n${purpose.sourceText.trim()}` : ''}`,
         listFacts('Earlier steps, proved, in scope as lemmas', purpose.earlierSteps),
-        listFacts('Results the author cites here (hypotheses of the statement; not proved by lale)', purpose.citations),
+        listFacts('Results the author cites here (hypotheses of the statement, not proved by lale, unless marked proved)', purpose.citations),
       ];
     case 'composition':
       return [
         `## Composition\nProve the theorem from the steps below in at most ${purpose.maxProofLines} lines, with no helper files.`,
         listFacts("The author's steps, all proved, in scope as lemmas", purpose.steps),
-        listFacts('Cited results (hypotheses of the statement; not proved by lale)', purpose.citations),
+        listFacts('Cited results (hypotheses of the statement, not proved by lale, unless marked proved)', purpose.citations),
       ];
   }
 }
@@ -241,6 +267,7 @@ function initialUserMessage(
   budget: AgentBudget,
   maxTurns: number,
   deadlineMs: number,
+  resumed: string,
 ): string {
   const sections = [
     input.statementText ? `## The claim as written (LaTeX)\n${input.statementText}` : '',
@@ -248,16 +275,35 @@ function initialUserMessage(
     input.ambientContext?.trim() ? `## Standing hypotheses from the surrounding text\n${input.ambientContext.trim()}` : '',
     `## Frozen Lean statement (prove this; it cannot change)\n\`\`\`lean\n${input.frozen.leanSource.trim()}\n\`\`\``,
     input.dependencyDeclarations.trim()
-      ? `## Already-accepted declarations you may use (placed before your files)\n\`\`\`lean\n${input.dependencyDeclarations.trim()}\n\`\`\``
+      ? `## Already-accepted declarations you may use (placed before your files; proofs omitted here)\n\`\`\`lean\n${declarationsForPrompt(input.dependencyDeclarations)}\n\`\`\``
       : '',
     input.proofText?.trim()
       ? `## The author's proof (LaTeX${purpose.kind === 'theorem' ? ', advisory' : ''})\n${input.proofText.trim()}`
       : '',
     purpose.kind === 'composition' ? '' : `## Helper namespace\n\`${helperNamespace}\``,
     `## Limits\nBudget: ${usd(budget.ceilingUsd)} hard ceiling; a give-up is refused before ${usd(budget.floorUsd)} is spent. At most ${maxTurns} turns and ${Math.round(deadlineMs / 60000)} minutes.`,
-    'Begin by planning, then start writing files.',
+    resumed,
+    resumed ? 'Continue from the saved work: keep what is useful, fix or replace what is not.' : 'Begin by planning, then start writing files.',
   ];
   return sections.filter(Boolean).join('\n\n');
+}
+
+const MAX_RESUMED_WORK_CHARS = 60_000;
+const MAX_RESUMED_CHECK_CHARS = 6_000;
+
+/** The saved work as the agent is shown it. It is already in the workspace. */
+function resumedSection(workspace: Workspace, note: string | null | undefined, checked: string): string {
+  const files = workspace.paths.map((path) => ({ path, content: workspace.read(path)! }));
+  const size = files.reduce((n, f) => n + f.content.length, workspace.proof.length);
+  const block = (title: string, code: string): string => `### ${title}\n\`\`\`lean\n${code.trim()}\n\`\`\``;
+  return [
+    '## Saved work from an earlier attempt\nAn earlier attempt at this statement stopped before it was finished. Its files are already in your workspace. Nothing here has been accepted: judge it by what Lean says.',
+    note?.trim() ? `### Its account of what was missing\n${note.trim()}` : '',
+    ...(size <= MAX_RESUMED_WORK_CHARS
+      ? [...files.map((f) => block(f.path, f.content)), workspace.proof.trim() ? block('proof (set_proof)', workspace.proof) : '']
+      : [`${workspaceSummary(workspace)}. Too long to show here; read_file shows a file.`]),
+    `### What check says about it now\n${checked.slice(0, MAX_RESUMED_CHECK_CHARS)}`,
+  ].filter(Boolean).join('\n\n');
 }
 
 /**
@@ -281,6 +327,13 @@ export function compactHistory(messages: ChatMessage[], keepRecent: number): voi
       }
     }
   }
+}
+
+/** How much `compactHistory` would remove. */
+export function compactableBytes(messages: ChatMessage[], keepRecent: number): number {
+  const compacted = structuredClone(messages);
+  compactHistory(compacted, keepRecent);
+  return estimateChatBytes(messages, []) - estimateChatBytes(compacted, []);
 }
 
 export async function runAgentProver(input: AgentProverInput): Promise<AgentProverResult> {
@@ -312,11 +365,15 @@ export async function runAgentProver(input: AgentProverInput): Promise<AgentProv
       : {}),
   };
   const usage: TokenUsage = { inputTokens: 0, outputTokens: 0 };
-  const spent = (): number => usage.inputTokens * input.pricing.prompt + usage.outputTokens * input.pricing.completion;
+  // What the provider billed, or list price where it does not say. The history
+  // is resent every turn and mostly cached, so list price ran about twice the
+  // bill and stopped agents at half their budget.
+  let spentUsd = 0;
+  const spent = (): number => spentUsd;
   const transcript: AgentTranscriptEntry[] = [];
   const messages: ChatMessage[] = [
     { role: 'system', content: agentSystemPrompt(purpose) },
-    { role: 'user', content: initialUserMessage(input, purpose, workspace.helperNamespace, budget, maxTurns, deadlineMs) },
+    { role: 'user', content: initialUserMessage(input, purpose, workspace.helperNamespace, budget, maxTurns, deadlineMs, '') },
   ];
 
   let turn = 0;
@@ -339,13 +396,14 @@ export async function runAgentProver(input: AgentProverInput): Promise<AgentProv
       spentUsd: spent(),
       usage: { ...usage },
       elapsedMs: now() - started,
-      workspace: {
-        files: workspace.paths.map((path) => ({ path, content: workspace.read(path)! })),
-        proof: workspace.proof,
-      },
+      workspace: snapshot(),
       transcript,
     };
   };
+  const snapshot = (): AgentProverResult['workspace'] => ({
+    files: workspace.paths.map((path) => ({ path, content: workspace.read(path)! })),
+    proof: workspace.proof,
+  });
   // Before giving up, check what is there. A run can stop with a complete
   // proof written but not yet submitted (in a live run, a 5-line proof of
   // Fermat's little theorem one turn short of its budget), and checking it
@@ -365,12 +423,39 @@ export async function runAgentProver(input: AgentProverInput): Promise<AgentProv
     return finish('proofIncomplete', reason, `${why}${note} Workspace at stop: ${workspaceSummary(workspace)}`);
   };
 
+  if (input.resume && purpose.kind !== 'composition') {
+    for (const file of input.resume.files) {
+      // Written under the same limits as the agent's own; what no longer fits is left out.
+      try { workspace.write(file.path, file.content); } catch { /* not worth stopping for */ }
+    }
+    if (input.resume.proof.trim()) {
+      try { workspace.setProof(input.resume.proof); } catch { /* likewise */ }
+    }
+    if (workspace.paths.length > 0 || workspace.proof.trim()) {
+      // Cut off between writing a proof and submitting it: Lean can settle that for nothing.
+      if (workspace.proof.trim()) {
+        const verdict = await finalGate(workspace, input.runner, ctx.checkTimeoutMs, ctx.gateConstraints);
+        if (verdict.accepted && verdict.leanSource) return finish('verified', 'accepted', null, verdict.leanSource);
+      }
+      const checked = await executeTool(ctx, 'check', '{}');
+      if (checked.control.kind === 'environmentFault') {
+        return finish('verificationBlocked', 'environment', `Lean could not run: ${checked.control.message}`);
+      }
+      messages[1] = {
+        role: 'user',
+        content: initialUserMessage(input, purpose, workspace.helperNamespace, budget, maxTurns, deadlineMs,
+          resumedSection(workspace, input.resume.note, checked.content)),
+      };
+    }
+  }
+  let saved = JSON.stringify(snapshot());
+
   for (;;) {
     if (input.signal?.aborted) return stopped('aborted', 'Run was cancelled.');
     if (turn >= maxTurns) return stopped('turns', `Stopped after ${maxTurns} turns without an accepted proof.`);
     if (now() - started >= deadlineMs) return stopped('deadline', `Stopped at the ${Math.round(deadlineMs / 60000)}-minute limit without an accepted proof.`);
 
-    compactHistory(messages, KEEP_RECENT_TOOL_RESULTS);
+    if (compactableBytes(messages, KEEP_RECENT_TOOL_RESULTS) >= COMPACT_BATCH_BYTES) compactHistory(messages, KEEP_RECENT_TOOL_RESULTS);
     let contextBytes = estimateChatBytes(messages, tools);
     if (contextBytes > SOFT_CONTEXT_BYTES) {
       compactHistory(messages, 3);
@@ -392,9 +477,12 @@ export async function runAgentProver(input: AgentProverInput): Promise<AgentProv
 
     turn++;
     let reply: Awaited<ReturnType<ModelClient['chat']>>;
+    let creditRefusals = 0;
     for (let attempt = 0; ; attempt++) {
       try {
-        reply = await input.client.chat(messages, tools, turnOutput);
+        // Full size once more after the first wait, then half, then a quarter.
+        const reduced = Math.max(MIN_CREDIT_RETRY_OUTPUT_TOKENS, turnOutput >> Math.max(0, creditRefusals - 1));
+        reply = await input.client.chat(messages, tools, Math.min(turnOutput, reduced));
         break;
       } catch (error) {
         if (error instanceof BudgetExceededError) {
@@ -402,6 +490,12 @@ export async function runAgentProver(input: AgentProverInput): Promise<AgentProv
         }
         const status = (error as { status?: unknown }).status;
         if (status === 402 || /\b402\b.*credit/i.test(String(error))) {
+          const wait = CREDIT_RETRY_DELAYS_MS[creditRefusals];
+          if (wait !== undefined && !input.signal?.aborted) {
+            creditRefusals++;
+            await sleep(wait);
+            continue;
+          }
           return finish('verificationBlocked', 'credit', `The model provider refused for lack of credit: ${String(error).slice(0, 300)}`);
         }
         // Other client errors will not change on retry.
@@ -414,6 +508,8 @@ export async function runAgentProver(input: AgentProverInput): Promise<AgentProv
     }
     usage.inputTokens += reply.usage.inputTokens;
     usage.outputTokens += reply.usage.outputTokens;
+    spentUsd += reply.usage.costUsd
+      ?? reply.usage.inputTokens * input.pricing.prompt + reply.usage.outputTokens * input.pricing.completion;
     messages.push(reply.message);
     const calls = reply.message.toolCalls ?? [];
     input.onEvent?.({ type: 'turn', turn, spentUsd: spent(), elapsedMs: now() - started, tools: calls.map((c) => c.name) });
@@ -471,6 +567,13 @@ export async function runAgentProver(input: AgentProverInput): Promise<AgentProv
         answerRemaining(index);
         return finish('verificationBlocked', 'environment', `Lean could not run: ${control.message}`);
       }
+    }
+
+    const work = snapshot();
+    const serialized = JSON.stringify(work);
+    if (serialized !== saved) {
+      saved = serialized;
+      input.onWorkspace?.(work);
     }
 
     function recordTool(tool: string, args: string, output: string): void {

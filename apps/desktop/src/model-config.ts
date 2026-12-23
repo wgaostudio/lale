@@ -9,16 +9,9 @@ export const DEFAULT_OPENROUTER_BASE_URL = 'https://openrouter.ai/api/v1';
 // own Check proof steps evals have passed on. GPT-6.3 Astra (Dec 2026, same
 // price; its release notes are about audio and video, not proof) and Fable
 // 5.2 are selectable; compare with `pnpm evals -- --live --model <id>` before
-// changing the default. A steps run stops with an error if OpenRouter has no
-// price for the model, rather than proceed with the one-shot prover.
+// changing the default. A proof check stops before spending
+// anything if OpenRouter has no price for the model.
 export const ASTRA_MODEL: ProverModel = 'openai/gpt-6.2-astra';
-export const ASTRA_6_3_MODEL: ProverModel = 'openai/gpt-6.3-astra';
-export const FABLE_MODEL: ProverModel = 'anthropic/claude-fable-5.2';
-export const SUPPORTED_PROVER_MODELS: ReadonlyArray<{ modelId: ProverModel; label: string }> = [
-  { modelId: ASTRA_MODEL, label: 'GPT-6.2 Astra' },
-  { modelId: ASTRA_6_3_MODEL, label: 'GPT-6.3 Astra' },
-  { modelId: FABLE_MODEL, label: 'Claude Fable 5.2' },
-];
 export const DEFAULT_FORMALIZER_MODEL = ASTRA_MODEL;
 export const DEFAULT_AUXILIARY_MODEL = ASTRA_MODEL;
 

@@ -29,10 +29,11 @@
 
   /* --- Status ---------------------------------------------------------
    * The only colour in the system. Each has a vivid `mark` for glyphs and
-   * dots, and a darkened `ink` that clears 4.5:1 on white for text; the two
-   * that tint a whole surface also carry a `wash`. */
+   * dots, a darkened `ink` that clears 4.5:1 on white for text, and a `wash`
+   * for tinting a whole surface. */
   --lale-ok-mark: #4cb782;
   --lale-ok-ink: #2c7a53;
+  --lale-ok-wash: #eff8f3;
 
   --lale-warn-mark: #f2c94c;
   --lale-warn-ink: #7a5e10;

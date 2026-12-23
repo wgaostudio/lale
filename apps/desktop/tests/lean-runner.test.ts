@@ -3,7 +3,7 @@ import { mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { LeanRunner, parseDiagnostics } from '@lale/lean-runner';
+import { awakeTimeout, declarationsForPrompt, LeanRunner, parseDiagnostics } from '@lale/lean-runner';
 
 // `LeanRunnerConfig.command` / `commandArgs` exist so the toolchain can be
 // swapped, which makes the whole harness testable without Lean: a stub binary
@@ -43,7 +43,18 @@ const nonce = (/LALE_CERT_([0-9a-f-]+)/.exec(source) || [])[1] || 'no-nonce';
 const stub = ${JSON.stringify(stub)};
 if (stub.failImportsWith && /^import /m.test(source)) { process.stdout.write(stub.failImportsWith + '\\n'); process.exit(1); }
 if (stub.floodBytes) process.stdout.write('x'.repeat(stub.floodBytes));
-if (stub.stdout) process.stdout.write(String(stub.stdout).split('$NONCE').join(nonce) + '\\n');
+// Like the real probe, a certificate goes to the file the probe names, and
+// only the marker is printed.
+const certPath = (/IO\\.FS\\.writeFile "([^"]+)"/.exec(source) || [])[1];
+const marker = 'LALE_CERT_' + nonce + ':';
+if (stub.stdout) {
+  const lines = String(stub.stdout).split('$NONCE').join(nonce).split('\\n').map((line) => {
+    if (!certPath || !line.startsWith(marker)) return line;
+    fs.writeFileSync(certPath, line.slice(marker.length));
+    return marker + 'file';
+  });
+  process.stdout.write(lines.join('\\n') + '\\n');
+}
 if (stub.stderr) process.stderr.write(String(stub.stderr) + '\\n');
 if (stub.hangMs) { setTimeout(() => process.exit(stub.exitCode || 0), stub.hangMs); }
 else process.exit(stub.exitCode || 0);
@@ -178,6 +189,51 @@ test('output past the cap stops the run instead of buffering without bound', asy
   assert.match(result.diagnostics.at(-1)!.message, /Lean output limit exceeded/);
 });
 
+test('a failed check never hands its certificate line to the caller', async () => {
+  // The probe runs even when the statement has errors. Its output is glued by
+  // the diagnostic parser onto the message before it, and callers quote
+  // diagnostics back to a model, so it must be cut off there.
+  const { runner } = runnerWith({
+    stdout: `check.lean:2:20: error: unknown identifier foo\n${cert('x'.repeat(5_000), ['sorryAx'])}`,
+    exitCode: 1,
+  });
+  const result = await runner.check(THEOREM, { declarationName: 't' });
+
+  assert.equal(result.status, 'error');
+  assert.equal(result.diagnostics.some((d) => d.message.includes('LALE_CERT')), false);
+  assert.equal(result.stdout.includes('LALE_CERT'), false);
+  assert.match(result.diagnostics[0]!.message, /unknown identifier foo/);
+});
+
+test('a certificate larger than the output cap still reads back', async () => {
+  // What two research steps did: Lean accepted the statement, but its goal
+  // overran the 1 MB output cap when printed. It now goes to a file.
+  const { runner, projectDir } = runnerWith(
+    { stdout: `check.lean:26:8: warning: declaration uses \`sorry\`\n${cert('x'.repeat(5_000), ['sorryAx'])}` },
+    { outputCapBytes: 2_000 },
+  );
+  const result = await runner.check(THEOREM, { declarationName: 't', allowTrustViolations: ['sorry'] });
+
+  assert.equal(result.status, 'ok');
+  assert.equal(result.certificate?.normalizedGoalTerm, 'x'.repeat(5_000));
+  assert.equal(result.diagnostics.some((d) => d.message.includes('LALE_CERT')), false);
+  assert.deepEqual(readdirSync(join(projectDir, 'Checks')), [], 'the certificate file is removed');
+});
+
+test("Lean's coded errors are read as located diagnostics", async () => {
+  // Lean 4.33 writes `error(lean.synthInstanceFailed):`. Read as unlocated, the
+  // message was buried in raw output and the formalizer never saw it.
+  const { runner } = runnerWith({
+    stdout: 'check.lean:52:16: error(lean.synthInstanceFailed): failed to synthesize instance of type class\n  Semiring (F ⊗[L] A)',
+    exitCode: 1,
+  });
+  const result = await runner.check(THEOREM, { declarationName: 't', allowTrustViolations: ['sorry'] });
+
+  assert.equal(result.status, 'error');
+  assert.equal(result.diagnostics[0]!.line, 52);
+  assert.match(result.diagnostics[0]!.message, /^failed to synthesize instance of type class\n  Semiring/);
+});
+
 test('a toolchain that cannot be spawned is an environment fault, not a bad proof', async () => {
   const { projectDir } = runnerWith({});
   const runner = new LeanRunner({
@@ -258,4 +314,51 @@ test.after(() => {
   for (const dir of readdirSync(tmpdir()).filter((d) => d.startsWith('lale-runner-'))) {
     rmSync(join(tmpdir(), dir), { recursive: true, force: true });
   }
+});
+
+test("time the computer spends asleep does not count towards Lean's limit", async () => {
+  // Every reading is real time plus however long the lid was closed.
+  let asleep = 0;
+  const now = () => performance.now() + asleep;
+  let fired = false;
+  const stop = awakeTimeout(1_500, () => { fired = true; }, now);
+  setTimeout(() => { asleep = 600_000; }, 200);
+  await new Promise((resolve) => { setTimeout(resolve, 1_200); });
+  assert.equal(fired, false, 'ten minutes asleep are not ten minutes of checking');
+  await new Promise((resolve) => { setTimeout(resolve, 700); });
+  assert.equal(fired, true, 'the limit still applies once awake');
+  stop();
+});
+
+test('prompts show what accepted declarations say, not how they were proved', () => {
+  const shown = declarationsForPrompt([
+    'import Mathlib', 'namespace N', 'noncomputable def size (n : Nat) : Nat :=', '  n + 1', 'end N',
+    'section', 'open Nat', 'theorem big_step1 : 1 = 1 := by', '  rfl', 'end',
+    'section', '/-- Why it helps. -/', 'theorem helper (n : Nat := 2) (h : n = n) :', '    n = n := by', '  -- theorem inside a proof', '  exact h', 'end',
+    'theorem big : (fun x : Nat => x) = id := by', '  have := big_step1', '  rfl',
+    'theorem local_let : let y := 1; y = 1 := by', '  rfl',
+    'theorem lone_step2 : 2 = 2 := rfl',
+  ].join('\n'));
+  assert.match(shown, /def size \(n : Nat\) : Nat :=\n  n \+ 1/, 'a definition is its body');
+  assert.match(shown, /Why it helps[^]*theorem helper \(n : Nat := 2\) \(h : n = n\) :\n    n = n := by …/);
+  assert.match(shown, /theorem big : \(fun x : Nat => x\) = id := by …/);
+  assert.doesNotMatch(shown, /exact h|have := /);
+  assert.doesNotMatch(shown, /big_step1|open Nat/, "an accepted theorem's own steps are not needed to use it");
+  assert.match(shown, /lone_step2 : 2 = 2/, 'steps of a proof still under way are');
+  assert.match(shown, /let y := 1; y = 1 := by\n  rfl/, 'kept whole where the end of the statement is in doubt');
+  assert.equal(declarationsForPrompt(''), '');
+});
+
+test('the helpers behind an accepted claim are left out of prompts; those of a proof under way are not', () => {
+  const block = (owner: string, lemma: string) => [`namespace LaleAux.${owner}`, `theorem ${lemma} : 1 = 1 := by`, '  rfl', `end LaleAux.${owner}`];
+  const shown = declarationsForPrompt([
+    'def kept : Nat := 1',
+    ...block('done_step1', 'inner'), 'theorem done_step1 : 1 = 1 := by', '  rfl',
+    ...block('done', 'glue'), 'theorem done : 1 = 1 := by', '  rfl',
+    ...block('open_step1', 'useful'), 'theorem open_step1 : 2 = 2 := by', '  rfl',
+  ].join('\n'));
+  assert.doesNotMatch(shown, /inner|glue|done_step1/);
+  assert.match(shown, /def kept/);
+  assert.match(shown, /theorem done : 1 = 1/);
+  assert.match(shown, /namespace LaleAux\.open_step1\ntheorem useful : 1 = 1[^]*theorem open_step1 : 2 = 2/);
 });

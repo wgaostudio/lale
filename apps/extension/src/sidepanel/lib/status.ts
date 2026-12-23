@@ -4,6 +4,7 @@
  * call sites.
  */
 import { isVerifiableClaimKind, type ParsedClaim } from '@lale/document-parser';
+import type { VerificationOutcome } from '@lale/protocol';
 import type { Tone } from '@lale/ui';
 import type { ClaimRuntimeState, ExtensionState, InformalAuditState } from '../../shared/messages';
 
@@ -19,9 +20,20 @@ export function capitalize(value: string): string {
   return value.charAt(0).toUpperCase() + value.slice(1);
 }
 
+/**
+ * The status to show for a claim. A proof with steps left over is not a failed
+ * one: the check may only have run out of budget, and the steps say what is
+ * wrong when something is.
+ */
+export function shownStatus(runtime: ClaimRuntimeState | undefined): string {
+  if (runtime?.status === 'failed' && runtime.outcome === 'proofIncomplete') return 'not proved';
+  return runtime?.status ?? 'pending';
+}
+
 export function statusTone(status: string): Tone {
   if (status === 'formalized' || status === 'verified' || status === 'verifiedByOverride') return 'ok';
-  if (status === 'failed' || status === 'blocked') return 'bad';
+  // Blocked is about the run, not the paper, so it is not red.
+  if (status === 'failed') return 'bad';
   if (status === 'pending') return 'idle';
   return 'warn';
 }
@@ -74,10 +86,27 @@ export function formatRunPhase(phase: NonNullable<ClaimRuntimeState['phase']>): 
   }
 }
 
+/** The outcomes of docs/tester-quickstart.md, in a sentence. */
+const OUTCOME_TEXT: Record<VerificationOutcome, string> = {
+  formalized: 'Stated in Lean. Nothing has been proved yet.',
+  verified: 'Lean accepted the proof.',
+  verifiedGivenCitations: 'The proof holds if the results it cites do. Those were not proved.',
+  malformedClaim: 'The statement could not be written in Lean. It may be unclear about types or quantifiers.',
+  malformedProof: 'There is no proof next to this claim to check.',
+  proofIncomplete: 'Not every step was proved, or no complete proof was found.',
+  proofDoesNotSupportClaim: 'Lean accepted a proof, but of a statement that may not match yours.',
+  formalizationUnfaithful: 'The Lean statement did not match yours. The run log gives the reason.',
+  dependencyMissing: 'A claim this one refers to has to be checked first.',
+  verificationBlocked: 'The check could not finish. This says nothing about your proof.',
+};
+
 export function formatRuntimeStage(
   claim: ParsedClaim,
   runtime: ClaimRuntimeState | undefined,
 ): string {
+  if (runtime?.status === 'stale') return 'The text has changed since the last check.';
+  // A finished run can record the phase it ended in, so its outcome comes first.
+  if (runtime?.outcome) return OUTCOME_TEXT[runtime.outcome];
   if (runtime?.phase && runtime.phase !== 'complete') return formatRunPhase(runtime.phase);
   if (runtime?.lastMessage) return runtime.lastMessage;
 
@@ -86,9 +115,15 @@ export function formatRuntimeStage(
     return 'ready for downstream use';
   }
   if (status === 'failed') return 'failed before stage was recorded';
-  if (status === 'stale') return 'stale; rerun required';
   if (status === 'checking') return 'queued';
   return isVerifiableClaim(claim) ? 'not started' : 'not formalized';
+}
+
+/** Why a run could not finish: the last error it reported, without the pipeline's prefix. */
+export function blockedReason(current: ExtensionState, runtime: ClaimRuntimeState | undefined): string | null {
+  if (runtime?.outcome !== 'verificationBlocked') return null;
+  const error = current.latestRunEvents.filter((event) => event.auditRunId === runtime.runId && event.level === 'error').at(-1);
+  return error?.message.replace(/^Pipeline (resume )?error: /, '') ?? null;
 }
 
 export function formatRunEventLine(event: ExtensionState['latestRunEvents'][number]): string {

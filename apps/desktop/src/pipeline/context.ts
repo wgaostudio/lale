@@ -196,29 +196,3 @@ export function formatDependencyDeclarations(deps: ResolvedDependency[]): string
     )
     .join('\n');
 }
-
-// ---------------------------------------------------------------------------
-// Claim fingerprinting helpers (used to build the cache key)
-// ---------------------------------------------------------------------------
-
-export function buildEnvironmentFingerprint(
-  context: NormalizedClaimContext,
-  leanVersion: string,
-  mathlibRevision: string,
-): string {
-  // Stable representation of the claim's mathematical environment.
-  return JSON.stringify({
-    leanVersion,
-    mathlibRevision,
-    // Ambient hypotheses are part of what the claim means, so editing them must
-    // invalidate cached results for the claims that inherit them.
-    ambientContext: context.ambientContext,
-    deps: context.resolvedDependencies.map((d) => ({
-      label: d.label,
-      statementText: d.statementText,
-      fingerprint: d.fingerprint,
-      leanDeclaration: d.leanDeclaration,
-    })),
-    unresolvedDeps: context.unresolvedDependencyLabels,
-  });
-}

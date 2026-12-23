@@ -11,12 +11,12 @@ function step(idx: number, claim: string, proved: boolean | 'refuted', report: s
   const proofStatus = proved === 'refuted' ? 'refuted' : proved ? 'proved' : 'unproved';
   return { idx, claim, sourceText: '', status: 'checked', proofStatus, closedBy: proved ? 'agent' : null,
     uses: [], cites: [], leanStatement: null, backtranslation: null, diagnostics: [], report,
-    refutation: proved === 'refuted' ? 'theorem s_refuted : ¬ (∀ n, Even (n ^ 2)) := by …' : null, spentUsd: null, turns: null };
+    refutation: proved === 'refuted' ? 'theorem s_refuted : ¬ (∀ n, Even (n ^ 2)) := by …' : null, spentUsd: null, turns: null, reusedFrom: null };
 }
 
 function result(outcome: RunResult['outcome'], argument: RunResult['argument'] = null): RunResult {
   return { protocolVersion: 1, runId: 'r', claimId: 'c', status: 'finished', outcome, faithfulnessVerdict: null,
-    leanSource: null, diagnostics: [], durationMs: 1, argument };
+    leanSource: null, diagnostics: [], durationMs: 1, argument, terms: [] };
 }
 
 const composition = (status: 'proved' | 'unproved' | 'skipped') => ({ status, conditionalOn: [], closedBy: null, report: null, diagnostics: [] });

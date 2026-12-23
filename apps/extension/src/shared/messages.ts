@@ -1,6 +1,5 @@
 import type { ParsedDocument } from '@lale/document-parser';
 import type {
-  AcceptedRunResponse,
   VerificationMode,
   DesktopProject,
   ExtensionClaimStatus,
@@ -9,6 +8,7 @@ import type {
   OverleafDocumentSnapshot,
   OverleafProjectContext,
   ProofArgument,
+  TermMeaning,
   ProverOptions,
   ProviderConfigSummary,
   ProvisionEvent,
@@ -33,6 +33,8 @@ export interface ClaimRuntimeState {
   claimId: string;
   status: ExtensionClaimStatus;
   runId: string | null;
+  /** The latest Check proof steps run with saved steps, which a new check can continue from. */
+  argumentRunId: string | null;
   phase: RunPhase | null;
   lastMessage: string | null;
   outcome: VerificationOutcome | null;
@@ -55,6 +57,17 @@ export interface InformalAuditState {
   message: string | null;
 }
 
+export interface ClaimArgument {
+  runId: string;
+  argument: ProofArgument;
+}
+
+/** Where a claim's terms got their meaning, as of the run that stated it in Lean. */
+export interface ClaimTerms {
+  runId: string;
+  terms: TermMeaning[];
+}
+
 export interface ExtensionState {
   desktopStatus: DesktopConnectionStatus;
   desktopAuthStatus: DesktopAuthStatus;
@@ -66,9 +79,7 @@ export interface ExtensionState {
   snapshot: OverleafDocumentSnapshot | null;
   parsedDocument: ParsedDocument | null;
   claimStates: ClaimRuntimeState[];
-  activeRunId: string | null;
   latestRunEvents: RunEvent[];
-  latestAcceptedRun: AcceptedRunResponse | null;
   informalAudit: InformalAuditState | null;
   formalizerConfig: ProviderConfigInfo | null;
   /** Proof generation — the deepest reasoning and the largest share of spend. */
@@ -82,8 +93,14 @@ export interface ExtensionState {
   provisionEvents: ProvisionEvent[];
   /** Model and budget for Check proof steps; kept across sessions. */
   proverPreferences: ProverOptions;
-  /** The argument from the most recent Check proof steps run that reached its steps. */
-  latestArgument: { runId: string; claimId: string; argument: ProofArgument } | null;
+  /** Step-by-step results by claim, filled in as a check runs and when a claim is opened. */
+  arguments: Record<string, ClaimArgument>;
+  /** By claim, read along with `arguments`. */
+  terms: Record<string, ClaimTerms>;
+  /** A check that could not be started, and why. */
+  startError: { claimId: string; message: string } | null;
+  /** A run asked to stop, which ends once its request in progress returns. */
+  stoppingRunId: string | null;
   error: string | null;
   updatedAt: string;
 }
@@ -100,9 +117,11 @@ export type ContentToBackgroundMessage =
 export type SidepanelToBackgroundMessage =
   | { type: 'sidepanel.getState' }
   | { type: 'sidepanel.refreshDesktop' }
-  | { type: 'sidepanel.createProject' }
-  | { type: 'sidepanel.verifyClaim'; claimId: string; mode?: VerificationMode }
-  | { type: 'sidepanel.jumpToSource'; claimId: string }
+  | { type: 'sidepanel.loadArgument'; claimId: string }
+  | { type: 'sidepanel.stopRun'; runId: string }
+  | { type: 'sidepanel.verifyClaim'; claimId: string; mode: VerificationMode; resumeFromRunId?: string }
+  /** `passage`: a sentence to select instead of the claim itself: one of its proof, or with `anywhere`, of the paper. */
+  | { type: 'sidepanel.jumpToSource'; claimId: string; passage?: string; anywhere?: boolean }
   | { type: 'sidepanel.acknowledgeInformalAudit'; runId: string; reason: string }
   | { type: 'sidepanel.requestPairing' }
   | { type: 'sidepanel.setBearerToken'; token: string }
@@ -112,6 +131,6 @@ export type SidepanelToBackgroundMessage =
   | { type: 'sidepanel.clearOpenRouterKey' }
   | { type: 'sidepanel.setProverPreferences'; preferences: ProverOptions };
 
-export type BackgroundToContentMessage = { type: 'content.jumpToSource'; startOffset: number };
+export type BackgroundToContentMessage = { type: 'content.jumpToSource'; startOffset: number; endOffset?: number };
 
 export type BackgroundBroadcastMessage = { type: 'state.updated'; state: ExtensionState };

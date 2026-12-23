@@ -2,8 +2,8 @@
   "name": "lale-next",
   "private": true,
   "version": "0.1.0",
-  "description": "Local-first Lean verification for Overleaf",
-  "packageManager": "pnpm@12.4.2",
+  "description": "Find the gaps in the proofs of your Overleaf paper, checked step by step in Lean 4",
+  "packageManager": "pnpm@12.10.0",
   "engines": {
     "node": ">=22",
     "pnpm": ">=12"
@@ -14,9 +14,10 @@
     "typecheck": "pnpm -r typecheck",
     "desktop:dev": "pnpm --filter @lale/desktop dev",
     "evals": "pnpm --filter @lale/desktop evals",
-    "test": "pnpm --filter @lale/desktop test",
+    "test": "pnpm --filter @lale/desktop test && pnpm --filter @lale/extension test",
     "research": "pnpm --filter @lale/desktop research",
-    "explain": "pnpm --filter @lale/desktop explain"
+    "explain": "pnpm --filter @lale/desktop explain",
+    "release": "pnpm --filter @lale/extension pack:store && pnpm --filter @lale/desktop-app dist && node scripts/collect-release.mjs"
   },
   "devDependencies": {
     "@types/node": "^25.6.2",

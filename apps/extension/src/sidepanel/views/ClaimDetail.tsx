@@ -1,13 +1,17 @@
 import type { ParsedClaim } from '@lale/document-parser';
-import type { VerificationMode } from '@lale/protocol';
+import type { ProverOptions, VerificationMode } from '@lale/protocol';
 import { Button, Panel, Pill, Section, Status } from '@lale/ui';
 import type { ExtensionState } from '../../shared/messages';
 import { ArgumentView } from '../components/ArgumentView';
+import { Callout } from '../components/Callout';
 import { InformalAudit } from '../components/InformalAudit';
 import { LatexBlock } from '../components/Latex';
+import { TermsView } from '../components/TermsView';
 import { TopBar } from '../components/TopBar';
 import { UpstreamPlan } from '../components/UpstreamPlan';
+import { currentActivity, formatUsd, isComplete, keepableCount, modelLabel } from '../lib/argument';
 import {
+  blockedReason,
   capitalize,
   findRuntime,
   formatDocumentItemStatus,
@@ -16,8 +20,18 @@ import {
   isRunning,
   isVerifiableClaim,
   shortLabel,
+  shownStatus,
   statusTone,
 } from '../lib/status';
+
+/** What a check can cost, said next to the button that starts it. */
+function costHint(prover: ProverOptions, defaultModelId: string | null): string {
+  const model = modelLabel(prover.model ?? defaultModelId);
+  const step = prover.stepCeilingUsd ?? (prover.budget === 'hard' ? 25 : 2);
+  return `Proving costs up to ${formatUsd(step)} a step, `
+    + (prover.runCapUsd ? `${formatUsd(prover.runCapUsd)} in all` : 'with no limit in all')
+    + `${model ? `, on ${model}` : ''}.`;
+}
 
 export function ClaimDetail({
   claim,
@@ -25,32 +39,39 @@ export function ClaimDetail({
   onBack,
   onSelect,
   onVerify,
+  onStop,
   onJumpToSource,
+  onOpenSettings,
   onAcknowledge,
 }: {
   claim: ParsedClaim;
   state: ExtensionState;
   onBack: () => void;
   onSelect: (claimId: string) => void;
-  onVerify: (claimId: string, mode: VerificationMode) => void;
-  onJumpToSource: (claimId: string) => void;
+  onVerify: (claimId: string, mode: VerificationMode, resumeFromRunId?: string) => void;
+  onStop: (runId: string) => void;
+  onJumpToSource: (claimId: string, passage?: string, anywhere?: boolean) => void;
+  onOpenSettings: () => void;
   onAcknowledge: (runId: string, reason: string) => void;
 }) {
   const verifiable = isVerifiableClaim(claim);
   const runtime = findRuntime(state, claim.id);
-  const status = runtime?.status ?? 'pending';
+  const status = shownStatus(runtime);
 
-  const isActiveRun = state.activeRunId != null && state.latestAcceptedRun?.claimId === claim.id;
-  const isInformalPaused =
-    state.informalAudit?.claimId === claim.id && state.informalAudit.paused;
-  const showLatestRun =
-    state.latestAcceptedRun?.claimId === claim.id && state.latestRunEvents.length > 0;
+  const checking = isRunning(status);
+  const runId = runtime?.runId ?? null;
+  const events = state.latestRunEvents.filter((event) => event.auditRunId === runId);
+  const activity = checking && runId ? currentActivity(events, runId) : null;
+  const stopping = runId !== null && state.stoppingRunId === runId;
+  const isInformalPaused = state.informalAudit?.claimId === claim.id && state.informalAudit.paused;
+  const reason = blockedReason(state, runtime);
 
-  const runPanelTitle = isInformalPaused
-    ? 'Verification paused'
-    : isActiveRun
-      ? `${verifiable ? 'Verification' : 'Formalization'} in progress`
-      : `Latest ${verifiable ? 'verification' : 'formalization'} run`;
+  // While a new check starts, the last one's steps stay up until it has its own.
+  const shown = state.arguments[claim.id] ?? null;
+  const live = checking && shown?.runId === runId;
+  const resumable = shown && claim.proof && (status === 'stale' || !isComplete(shown.argument)) ? shown : null;
+  const terms = state.terms[claim.id] ?? null;
+  const kept = resumable ? keepableCount(resumable.argument) : 0;
 
   return (
     <>
@@ -72,37 +93,103 @@ export function ClaimDetail({
       </div>
       <p className="lale-muted detail-stage">{formatRuntimeStage(claim, runtime)}</p>
 
-      <div className="actions detail-actions">
-        <Button variant="quiet" onClick={() => onJumpToSource(claim.id)}>
-          Source
-        </Button>
-        {verifiable ? (
-          <>
-            {/* Statement only: cheap, and enough to surface an ambiguous claim. */}
-            <Button variant="quiet" onClick={() => onVerify(claim.id, 'formalizeOnly')}>
-              Formalize only
+      {state.startError?.claimId === claim.id && (
+        <Callout tone="bad" title="The check did not start" body={state.startError.message} />
+      )}
+      {state.error && <Callout tone="bad" title="Error" body={state.error} />}
+      {reason && <Callout tone="warn" title="Why it stopped" body={reason} />}
+
+      <div className="detail-actions">
+        <div className="actions">
+          <Button variant="quiet" onClick={() => onJumpToSource(claim.id)}>
+            Show in paper
+          </Button>
+          {checking ? (
+            <Button disabled={!runId || stopping} onClick={() => runId && onStop(runId)}>
+              {stopping ? 'Stopping…' : 'Stop'}
             </Button>
-            {/* The author's own argument, step by step — "Verify" checks that the
-                theorem is true, which is not the same thing. */}
-            {claim.proof ? (
-              <Button variant="quiet" onClick={() => onVerify(claim.id, 'proofSkeleton')}>
-                Check proof steps
+          ) : verifiable ? (
+            <>
+              {/* Statement only: cheap, and enough to surface an ambiguous claim. */}
+              <Button variant={claim.proof ? 'quiet' : 'primary'} onClick={() => onVerify(claim.id, 'formalizeOnly')}>
+                Formalize only
               </Button>
-            ) : null}
-          </>
+              {resumable && (
+                <Button variant="quiet" onClick={() => onVerify(claim.id, 'proofSkeleton')}>
+                  Start over
+                </Button>
+              )}
+              {claim.proof && (
+                <Button variant="primary" onClick={() => onVerify(claim.id, 'proofSkeleton', resumable?.runId)}>
+                  {resumable ? (status === 'stale' ? 'Check changes' : 'Continue check') : shown ? 'Check again' : 'Check proof steps'}
+                </Button>
+              )}
+            </>
+          ) : (
+            <Button variant="primary" onClick={() => onVerify(claim.id, 'formalizeOnly')}>
+              Formalize
+            </Button>
+          )}
+        </div>
+        {stopping ? (
+          <p className="lale-muted actions-hint">
+            Waiting for the model request in progress, which is already paid for. Finished steps are saved.
+          </p>
+        ) : !checking && claim.proof && verifiable ? (
+          <p className="lale-muted actions-hint">
+            {kept > 0
+              ? status === 'stale'
+                // How many the edit touched is known only once the proof is split again.
+                ? 'Keeps the proved steps you haven’t changed, once Lean rechecks them. '
+                : `Keeps the ${kept === 1 ? 'proved step' : `${kept} proved steps`}, once Lean rechecks ${kept === 1 ? 'it' : 'them'}. `
+              : ''}
+            {costHint(state.proverPreferences, state.proposerConfig?.modelId ?? null)}{' '}
+            <button type="button" className="argument-jump" onClick={onOpenSettings}>Change</button>
+          </p>
+        ) : !checking && verifiable ? (
+          <p className="lale-muted actions-hint">
+            To check a proof, write it in a proof environment right after this claim.
+          </p>
         ) : null}
-        <Button variant="primary" onClick={() => onVerify(claim.id, verifiable ? 'full' : 'formalizeOnly')}>
-          {verifiable ? 'Verify' : 'Formalize'}
-        </Button>
       </div>
 
       <Section label={claim.kind === 'definition' ? 'Definition' : 'Statement'}>
         <LatexBlock source={claim.statement} />
       </Section>
 
+      {terms && (
+        <Section label="Terms">
+          <TermsView
+            terms={terms.terms}
+            outdated={status === 'stale' || (checking && terms.runId !== runId)}
+            claims={state.parsedDocument?.claims ?? []}
+            onSelect={onSelect}
+            onJump={(quote) => onJumpToSource(claim.id, quote, true)}
+          />
+        </Section>
+      )}
+
+      {verifiable && shown && (
+        <Section label={checking && !live ? 'Your last check' : 'Your proof, step by step'}>
+          <ArgumentView
+            argument={shown.argument}
+            live={live}
+            activity={live ? activity : null}
+            onJump={(passage) => onJumpToSource(claim.id, passage)}
+          />
+        </Section>
+      )}
+
       {verifiable ? (
         <Section label="Proof">
-          <LatexBlock source={claim.proof?.text ?? 'No adjacent proof block detected.'} />
+          {shown && claim.proof ? (
+            <details className="fold">
+              <summary>Show the whole proof</summary>
+              <LatexBlock source={claim.proof.text} />
+            </details>
+          ) : (
+            <LatexBlock source={claim.proof?.text ?? 'No adjacent proof block detected.'} />
+          )}
         </Section>
       ) : (
         <Section label="Formalization">
@@ -141,19 +228,14 @@ export function ClaimDetail({
         </Section>
       )}
 
-      {verifiable && state.latestArgument?.claimId === claim.id && (
-        <Section label="Your argument, step by step">
-          <ArgumentView argument={state.latestArgument.argument} />
-        </Section>
-      )}
-
-      {showLatestRun && (
-        <Section label={runPanelTitle}>
-          <Panel>
-            <pre className="run-log">
-              {state.latestRunEvents.map(formatRunEventLine).join('\n')}
-            </pre>
-          </Panel>
+      {events.length > 0 && (
+        <Section label={isInformalPaused ? 'Check paused' : checking ? 'Check in progress' : 'Last check'}>
+          <details className="fold">
+            <summary>Run log</summary>
+            <Panel>
+              <pre className="run-log">{events.map(formatRunEventLine).join('\n')}</pre>
+            </Panel>
+          </details>
         </Section>
       )}
     </>

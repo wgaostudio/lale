@@ -201,22 +201,6 @@ CREATE TABLE IF NOT EXISTS retrieval_hits (
   accepted         INTEGER NOT NULL DEFAULT 0
 );
 
--- §10.13
-CREATE TABLE IF NOT EXISTS lean_check_cache (
-  cacheKey                  TEXT PRIMARY KEY,
-  normalizedGoalHash        TEXT NOT NULL,
-  environmentFingerprintHash TEXT NOT NULL,
-  leanVersion               TEXT NOT NULL,
-  mathlibRevision           TEXT NOT NULL,
-  status                    TEXT NOT NULL CHECK (status IN ('ok','failed','timeout')),
-  provenByJson              TEXT,
-  diagnosticsJson           TEXT NOT NULL DEFAULT '[]',
-  elapsedMs                 INTEGER NOT NULL,
-  createdAt                 TEXT NOT NULL,
-  lastUsedAt                TEXT NOT NULL,
-  ttlExpiresAt              TEXT
-);
-
 -- §10.14
 CREATE TABLE IF NOT EXISTS final_proof_artifacts (
   finalProofId           TEXT PRIMARY KEY,
@@ -458,7 +442,8 @@ export interface AuditRunRow {
   targetClaimRevisionId: string | null;
   requestId: string;
   status: string;
-  mode: VerificationMode;
+  /** `full` in runs from before the agent was the only verifier. */
+  mode: VerificationMode | 'full';
   proverOptionsJson: string | null;
   phase: string | null;
   startedAt: string;
@@ -470,14 +455,4 @@ export interface AuditRunRow {
   proposerConfigId: string | null;
   formalizerConfigId: string | null;
   auxiliaryConfigId: string | null;
-}
-
-export interface RunEventRow {
-  eventId: string;
-  auditRunId: string;
-  timestamp: string;
-  phase: string;
-  level: string;
-  message: string;
-  payloadJson: string | null;
 }

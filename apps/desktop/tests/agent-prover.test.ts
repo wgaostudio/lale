@@ -196,12 +196,26 @@ test('a model error is retried, then reported as verificationBlocked', async () 
   assert.equal(result.stopReason, 'modelError');
   assert.equal(result.outcome, 'verificationBlocked');
 
-  // Out of credit: no retries, and a reason of its own (live run: HTTP 402 mid-paper).
+  // Out of credit: waits for holds on the balance to clear, then a reason of its own.
   let creditCalls = 0;
   const broke = { async chat() { creditCalls++; throw Object.assign(new Error('402 This request would exceed your available credits'), { status: 402 }); } } as unknown as ModelClient;
   const noCredit = await runAgentProver({ ...base, client: broke, runner });
-  assert.equal(creditCalls, 1);
+  assert.equal(creditCalls, 4);
   assert.equal(noCredit.stopReason, 'credit');
+
+  // A hold that clears is not an empty account (live run: stopped with $4.40 left).
+  const { client: working } = scriptedClient([[{ name: 'give_up', args: { report: 'x' } }]]);
+  const limits: number[] = [];
+  const waits: number[] = [];
+  const held = { async chat(m: ChatMessage[], t: never, max: number) {
+    limits.push(max);
+    if (limits.length <= 2) throw Object.assign(new Error('402 given your current in-flight requests'), { status: 402 });
+    return working.chat(m, t, max);
+  } } as unknown as ModelClient;
+  const cleared = await runAgentProver({ ...base, client: held, runner, maxTurns: 1, sleep: async (ms) => { waits.push(ms); } });
+  assert.notEqual(cleared.stopReason, 'credit');
+  assert.deepEqual(waits, [15_000, 30_000]);
+  assert.deepEqual(limits.slice(0, 3), [32_768, 32_768, 16_384], 'then a smaller hold is asked for');
 
   // Other client errors are not retried either.
   let badCalls = 0;
@@ -535,4 +549,60 @@ test('findAutomationTactics: tactics anywhere, not names or comments', async () 
   assert.deepEqual(findAutomationTactics('simp!\nexact?'), ['simp', 'exact?']);
   assert.deepEqual(findAutomationTactics('obtain ⟨k, hk⟩ := step1 a ha\nexact Nat.decide_eq_true hk -- omega'), []);
   assert.deepEqual(findAutomationTactics('have hsimp := step2\nexact hsimp'), []);
+});
+
+test("an agent's spend is what the provider billed, not list price", async () => {
+  const { runner } = fakeRunner();
+  const client = {
+    async chat() {
+      return { message: { role: 'assistant' as const, content: null, toolCalls: [{ id: 'g', name: 'give_up', arguments: JSON.stringify({ report: 'stuck' }) }] },
+        finishReason: 'tool_calls', reasoning: null, usage: { inputTokens: 1_000_000, outputTokens: 10, costUsd: 0.004 } };
+    },
+  } as unknown as ModelClient;
+  const result = await runAgentProver({ ...base, client, runner, budget: { ceilingUsd: 1, floorUsd: 0 } });
+  assert.equal(result.spentUsd, 0.004);
+});
+
+test('a saved attempt is continued: its files are in place and shown, and changes are reported', async () => {
+  const { runner } = fakeRunner();
+  const saves: string[][] = [];
+  const { client, seen } = scriptedClient([
+    [{ name: 'check', args: {} }],
+    [{ name: 'write_file', args: { path: 'B.lean', content: 'theorem b : True := trivial' } }],
+    [{ name: 'give_up', args: { report: 'b is not enough' } }],
+  ]);
+  const result = await runAgentProver({
+    ...base, client, runner, budget: { ceilingUsd: 1, floorUsd: 0 },
+    resume: { files: [{ path: 'A.lean', content: 'theorem a : True := by sorry' }, { path: '../bad', content: 'x' }], proof: '', note: 'a is still open' },
+    onWorkspace: (work) => saves.push(work.files.map((f) => f.path)),
+  });
+  const first = (seen[0]![1] as { content: string }).content;
+  assert.match(first, /theorem a : True := by sorry/);
+  assert.match(first, /a is still open/);
+  assert.match(first, /sorry at: A\.lean:1/, 'with what Lean says about it now');
+  assert.doesNotMatch(first, /Begin by planning/);
+  assert.deepEqual(saves, [['A.lean', 'B.lean']], 'only a turn that changed something is saved');
+  assert.deepEqual(result.workspace.files.map((f) => f.path), ['A.lean', 'B.lean'], 'a path that is not allowed is left out');
+});
+
+test('a saved proof that was complete is accepted without asking the model', async () => {
+  const { runner } = fakeRunner();
+  const { client, seen } = scriptedClient([{ text: 'should not be asked' }]);
+  const result = await runAgentProver({ ...base, client, runner, resume: { files: [], proof: 'intro n\nrfl' } });
+  assert.deepEqual([result.outcome, result.spentUsd, seen.length], ['verified', 0, 0]);
+  // The gate is the same one: a saved sorry is not a proof.
+  const cheat = await runAgentProver({ ...base, client, runner, resume: { files: [], proof: 'sorry' } });
+  assert.notEqual(cheat.outcome, 'verified');
+});
+
+test('the history sent each turn mostly extends the last one, so the provider can cache it', async () => {
+  const { runner } = fakeRunner();
+  const file = (i: number) => [{ name: 'write_file', args: { path: `F${i}.lean`, content: `-- ${'x'.repeat(4000)}` } }];
+  const { client, seen } = scriptedClient(Array.from({ length: 60 }, (_, i) => file(i)));
+  await runAgentProver({ ...base, client, runner, maxTurns: 60, budget: { ceilingUsd: 100, floorUsd: 0 } });
+  const rewritten = seen.slice(1).filter((messages, i) =>
+    seen[i]!.some((m, j) => JSON.stringify(m) !== JSON.stringify(messages[j]))).length;
+  assert.ok(rewritten >= 1 && rewritten <= 4, `old messages were changed before ${rewritten} of 59 requests`);
+  const largest = Math.max(...seen.map((m) => JSON.stringify(m).length));
+  assert.ok(largest < 220_000, `and it still stays bounded (${largest})`);
 });

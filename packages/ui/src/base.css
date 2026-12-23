@@ -96,13 +96,6 @@ code {
 /* --- Structure --------------------------------------------------------
  * A hairline rule separating sections, replacing the old bordered cards. */
 
-.lale-rule {
-  height: 1px;
-  border: 0;
-  margin: 0;
-  background: var(--lale-line);
-}
-
 .lale-section {
   padding: var(--lale-space-6) 0;
   border-top: 1px solid var(--lale-line);

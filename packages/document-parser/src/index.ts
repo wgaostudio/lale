@@ -667,9 +667,8 @@ function lineForOffset(lineStarts: number[], offset: number): number {
 // on the desktop, where `node:crypto` does not exist and Web Crypto is async —
 // and `parseLatexDocument` is synchronous by contract. So: not SHA-256, but wide
 // enough to be a fingerprint. The 32-bit version this replaces gave 8 hex digits
-// for a value that decides whether a cached proof may be reused and whether a
-// dependent claim goes stale; birthday collisions arrive at ~2^16 distinct
-// claims, which is not a comfortable margin for either decision.
+// for a value that decides whether a dependent claim goes stale; birthday
+// collisions arrive at ~2^16 distinct claims, which is not a comfortable margin.
 const FNV_OFFSET_BASIS_128 = 0x6c62272e07bb014262b821756295c58dn;
 const FNV_PRIME_128 = 0x0000000001000000000000000000013bn;
 const UINT128_MASK = (1n << 128n) - 1n;

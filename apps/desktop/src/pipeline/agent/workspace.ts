@@ -233,7 +233,7 @@ export class Workspace {
 
   /**
    * What gets stored as the accepted proof: helpers and the filled theorem,
-   * without the dependencies (stored separately, as for the one-shot proposer).
+   * without the dependencies (stored separately).
    * A later claim citing this one needs the helpers too, or it will not compile.
    */
   acceptedSource(): string {

@@ -9,6 +9,7 @@ import {
   isRunning,
   isVerifiableClaim,
   shortLabel,
+  shownStatus,
   statusTone,
 } from '../lib/status';
 
@@ -43,7 +44,7 @@ function PlanRow({
   }
 
   const runtime = findRuntime(state, item.claim.id);
-  const status = runtime?.status ?? 'pending';
+  const status = shownStatus(runtime);
   const action = isVerifiableClaim(item.claim) ? 'verify' : 'formalize';
 
   return (

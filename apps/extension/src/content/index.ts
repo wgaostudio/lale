@@ -19,7 +19,7 @@ sendProjectDetected();
 
 chrome.runtime.onMessage.addListener((message: BackgroundToContentMessage) => {
   if (message.type === 'content.jumpToSource') {
-    window.postMessage({ type: 'LALE_SCROLL_TO_OFFSET_REQUEST', offset: message.startOffset }, '*');
+    window.postMessage({ type: 'LALE_SCROLL_TO_OFFSET_REQUEST', offset: message.startOffset, endOffset: message.endOffset }, '*');
   }
 });
 
